@@ -8,6 +8,7 @@ import { clearNativeModels, discoverNativeModels, type NativeModelSpec } from ".
 import { nativeAgentRequest, type ProtocolContext } from "./protocol";
 import { API_ID, streamAntigravity } from "./stream";
 import { antigravityFetch, ccpaOperation, closeAntigravityTransport } from "./transport";
+import { antigravityUsage } from "./usage";
 
 const apiKey = z.object({
   token: z.string().min(1),
@@ -45,6 +46,7 @@ interface ExtensionAPI {
     streamSimple: typeof streamAntigravity;
     baseUrl: string;
     oauth: typeof antigravityOAuth & { modifyModels: (models: Model[]) => Model[] };
+    usage: typeof antigravityUsage;
     fetchDynamicModels(apiKey: string | undefined): Promise<readonly RosterModel[]>;
     models?: Pick<RosterModel, "id" | "name">[];
   }): void;
@@ -135,6 +137,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     streamSimple: streamAntigravity,
     fetchDynamicModels,
     oauth: { ...antigravityOAuth, modifyModels },
+    usage: antigravityUsage,
   };
   pi.registerProvider(PROVIDER_ID, config);
 

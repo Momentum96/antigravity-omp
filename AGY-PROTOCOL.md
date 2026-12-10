@@ -101,6 +101,14 @@ The extension imports the published SDK modules directly. The [19.4.11 loader](h
 
 The CLI also contains enterprise/WIF, ADC, remote authentication and API-key paths. This change aligns the existing consumer OAuth provider; those separate authentication products were not implemented or exercised.
 
+## Account quota
+
+The usage adapter calls `POST /v1internal:retrieveUserQuotaSummary` with `{"project":"<project>"}` over the existing consumer transport. OMP supplies each signed-in account's OAuth credential and project through `registerProvider(..., { usage })`. The adapter reads quota only; it does not claim banked resets.
+
+The response can contain top-level `buckets` and `groups[].buckets`. Each bucket can carry `bucketId`, `displayName`, `window`, one of `remainingFraction` or `remainingAmount`, and a protobuf Timestamp `resetTime`. The adapter displays grouped buckets once, skips disabled buckets, and does not assume a unit for `remainingAmount`.
+
+Craft evidence: the request project and RPC call are `ev_503de34558836af93f6773aee42b556652b4bec2c08cee7dbff38b90d827ee0b` and `ev_23e4b7341aad2d6bc72882952854e3b10b7f9a9221d4b01dc95c27602284224e`. The response descriptors are `ev_617f1801ef4aa4e9f40ec1ab8283950b40be055287d4f36ea07b24a5efdc2f16` and `ev_625992ddcee0f010f6e478a250152c5bb936bf87b0d377738a8f4c9faadd1150`. These are static observations.
+
 ## Generation JSON
 
 `POST /v1internal:streamGenerateContent?alt=sse` has these top-level fields:
