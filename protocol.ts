@@ -17,7 +17,7 @@ export interface ProtocolContext {
   };
 }
 
-/** Adapt the inherited Gemini builder to agy's modelapiccpa agent path. */
+/** Apply session labels to agy's modelapiccpa agent envelope. */
 export function nativeAgentRequest(payload: unknown, context: ProtocolContext): unknown {
   if (
     context.model?.provider !== "google-antigravity" ||

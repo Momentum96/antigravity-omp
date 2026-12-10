@@ -1,30 +1,80 @@
+import { randomUUID } from "node:crypto";
 import {
   createAssistantMessageEventStream,
   getEnvApiKey,
   isArkSchema,
-  streamSimple,
   type AssistantMessage,
   type Context,
   type CustomStreamSimpleFn,
   type ImageContent,
+  type Model,
+  type ProviderSessionState,
   type SimpleStreamOptions,
   type Tool,
   type ToolCall,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { ConfigurationError } from "@oh-my-pi/pi-ai/error";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { mapEffortToGoogleThinkingLevel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import {
+  assertStreamSucceeded,
+  createInitialAssistantMessage,
+  failStream,
+  finishStream,
+} from "@oh-my-pi/pi-ai/providers/assistant-stream";
+import {
+  CONTINUATION_MAX_ATTEMPTS,
+  consumeGoogleStream,
+  EMPTY_STREAM_BASE_DELAY_MS,
+  extractGoogleErrorMessage,
+  followGoogleContinuations,
+  googleStreamRequestId,
+  hasMeaningfulGoogleContent,
+  MAX_EMPTY_STREAM_RETRIES,
+  type GenerateContentResponse,
+} from "@oh-my-pi/pi-ai/providers/google-shared";
+import { assertProviderEnabled } from "@oh-my-pi/pi-ai/registry/oauth";
+import { createAbortSourceTracker } from "@oh-my-pi/pi-ai/utils/abort";
+import type { RawHttpRequestDump } from "@oh-my-pi/pi-ai/utils/http-inspector";
+import {
+  armPreResponseTimeout,
+  getStreamFirstEventTimeoutMs,
+  getStreamIdleTimeoutMs,
+  iterateWithIdleTimeout,
+} from "@oh-my-pi/pi-ai/utils/idle-iterator";
+import { notifyProviderResponse } from "@oh-my-pi/pi-ai/utils/provider-response";
+import { getShouldRetryFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { notifyProviderRetry, waitForRetry } from "@oh-my-pi/pi-ai/utils/retry-wait";
+import { rawSseEvent } from "@oh-my-pi/pi-ai/utils/sse-debug";
+import {
+  clampThinkingLevelForModel,
+  defaultSupportedEffort,
+  mapEffortToGoogleThinkingLevel,
+  resolveWireModelId,
+} from "@oh-my-pi/pi-catalog/model-thinking";
+import { fetchWithRetry, readSseJson } from "@oh-my-pi/pi-utils";
+import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { z } from "zod";
+import { antigravityUserAgent } from "./auth";
 import { toolContracts } from "./tool-contracts";
-import { nativeModelDetails } from "./native-models";
+import { ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
 import { agyBody } from "./prompts/agy";
-import { envelope, nativeWireRequest } from "./wire";
+import { antigravityFetch, getAntigravityTransportSignal } from "./transport";
+import { json, nativeWireRequest, type envelope } from "./wire";
 
 export const API_ID = "antigravity-cli";
-const identity = z.object({ token: z.string() });
-const part = z.record(z.string(), z.json());
-type Part = z.infer<typeof part>;
+const identity = z.object({
+  token: z.string().min(1),
+  projectId: z.string().min(1).optional(),
+  project_id: z.string().min(1).optional(),
+  expiresAt: z.number().optional(),
+  expires: z.number().optional(),
+});
+type Part = { [name: string]: z.infer<typeof json> };
+const part = json.transform((value, ctx): Part => {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  ctx.addIssue({ code: "custom", message: "Expected a JSON object" });
+  return z.NEVER;
+});
 const contractByHost = new Map(toolContracts.map((tool) => [tool.hostName, tool]));
 const nativeToolAliases: readonly (readonly [string, string])[] = [
   ["bash", "run_command"],
@@ -49,7 +99,7 @@ type ContractRoute = {
 };
 
 function toolParameters(tool: Tool) {
-  return z.json().parse(
+  return json.parse(
     JSON.parse(
       JSON.stringify(
         isArkSchema(tool.parameters)
@@ -62,6 +112,36 @@ function toolParameters(tool: Tool) {
     ),
   );
 }
+
+const sessionStateKey = "google-antigravity-session-state";
+const defaultTimeoutMs = 5 * 60_000;
+const firstEventTimeoutError = "Cloud Code Assist stream timed out while waiting for the first event";
+const idleTimeoutError = "Cloud Code Assist stream stalled while waiting for the next event";
+
+interface AntigravitySessionState extends ProviderSessionState {
+  agentId: string;
+  trajectoryId: string;
+  stepIndex: number;
+  requestCount: number;
+  lastExecutionId?: string | undefined;
+}
+
+function requestState(sessions: SimpleStreamOptions["providerSessionState"]): AntigravitySessionState {
+  const existing = sessions?.get(sessionStateKey) as AntigravitySessionState | undefined;
+  if (existing?.agentId && existing.trajectoryId) return existing;
+  const state: AntigravitySessionState = {
+    agentId: randomUUID(),
+    trajectoryId: randomUUID(),
+    stepIndex: 0,
+    requestCount: 0,
+    close: () => { sessions?.delete(sessionStateKey); },
+  };
+  sessions?.set(sessionStateKey, state);
+  return state;
+}
+
+type CcpaChunk = { response?: GenerateContentResponse; error?: GenerateContentResponse["error"] };
+const skipThoughtSignature = Buffer.from("skip_thought_signature_validator").toString("base64");
 
 function signature(value: string | undefined): string | undefined {
   if (!value) return undefined;
@@ -313,30 +393,93 @@ function nativeSystemInstruction(payload: unknown, isAntigravity: boolean): unkn
     : payload;
 }
 
-/** Preserve original options and messages before the shared CCA builder rewrites them. */
+/** Build the native request from the original messages, before provider-specific rewriting. */
 export const streamAntigravity: CustomStreamSimpleFn = (model, context, options) => {
+  const lifetime = getAntigravityTransportSignal();
   const routes = toolRoutes(context, options?.toolChoice);
   const cwd = options?.cwd ?? process.cwd();
-  const source = streamSimple(buildModel({ ...toModelSpec(model), api: "google-gemini-cli" }), context, {
-    ...options,
-    onPayload: async (payload) => {
-      const parsed = envelope.parse(payload);
-      const credentials = identity.parse(
-        JSON.parse(z.string().parse(options?.apiKey ?? getEnvApiKey(model.provider))),
-      );
-      const details = nativeModelDetails(`Bearer ${credentials.token}`, parsed.model);
+  const source = createAssistantMessageEventStream();
+  void (async () => {
+    const startTime = performance.now();
+    let firstTokenTime: number | undefined;
+    const responseMessage = createInitialAssistantMessage(API_ID, model.provider, model.id);
+    const initialUsage = responseMessage.usage;
+    // Shutdown is terminal like caller cancellation, not a retryable watchdog failure.
+    const abort = createAbortSourceTracker(options?.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime);
+    const signal = abort.requestSignal;
+    const stallSignal = options?.stallSignal;
+    const onStall = () => { abort.abortLocally(new AIError.StreamTimeoutError(idleTimeoutError)); };
+    if (stallSignal?.aborted) onStall();
+    else stallSignal?.addEventListener("abort", onStall, { once: true });
+    let rawRequestDump: RawHttpRequestDump | undefined;
+    try {
+      assertProviderEnabled(model.provider);
+      signal.throwIfAborted();
+      const key = options?.apiKey ?? getEnvApiKey(model.provider);
+      if (typeof key !== "string" || !key)
+        throw new ConfigurationError("Cloud Code Assist requires OAuth authentication. Use /login to authenticate.");
+      let parsedCredentials: unknown;
+      try {
+        parsedCredentials = JSON.parse(key);
+      } catch {
+        throw new ConfigurationError("Invalid Cloud Code Assist credentials. Use /login to re-authenticate.");
+      }
+      const credentials = identity.safeParse(parsedCredentials);
+      const project = credentials.data?.projectId ?? credentials.data?.project_id;
+      if (!credentials.success || !project)
+        throw new ConfigurationError("Missing or invalid token or projectId in Cloud Code Assist credentials.");
+      const { token, expires, expiresAt } = credentials.data;
+      const expiry = expiresAt ?? expires;
+      if (expiry && (expiry < 10_000_000_000 ? expiry * 1000 : expiry) <= Date.now())
+        throw new AIError.OAuthError("OAuth token expired before request; refresh the credential and retry.", {
+          kind: "token-refresh", provider: model.provider,
+        });
+      const authorization = `Bearer ${token}`;
+      const fetch = options?.fetch ?? antigravityFetch;
+      await ensureNativeRoster({ token, projectId: project }, model.baseUrl, signal, fetch);
+      signal.throwIfAborted();
+      const accountModel = nativeWireModel(authorization, model);
+      const reasoningOff = options?.disableReasoning || options?.forceReasoningOff;
+      const requestedEffort = reasoningOff ? undefined : options?.reasoning;
+      const effort = clampThinkingLevelForModel(accountModel, requestedEffort) ??
+        (accountModel.thinking?.requiresEffort && !accountModel.thinking.suppressWhenOff
+          ? defaultSupportedEffort(accountModel) : undefined);
+      const wireModelId = resolveWireModelId(accountModel, effort);
+      const details = nativeModelDetails(authorization, wireModelId, accountModel.baseUrl);
+      // Exact native InferAPIProviderFromModelName exceptions, not Gemini-name guesses.
+      // The account roster mapper fills ModelName and leaves ChatModelName unset.
+      const name = wireModelId.trim().toLowerCase();
+      const bareName = name.slice(name.lastIndexOf("/") + 1);
+      const inferredProvider = name.includes("claude") || /^(fable-|opus-|sonnet-|haiku-)/.test(bareName) ||
+        name.startsWith("anthropic/c") || name.includes("/anthropic/") ? 26
+        : /^(gpt-|o[134]-|glm-|kimi-)/.test(bareName) || name.startsWith("openai/") || name.includes("/openai/") ? 31
+        : 0;
+      const googleApiProviders = [
+        0, "API_PROVIDER_UNSPECIFIED",
+        1, "API_PROVIDER_INTERNAL",
+        3, "API_PROVIDER_GOOGLE_VERTEX",
+        24, "API_PROVIDER_GOOGLE_GEMINI",
+        30, "API_PROVIDER_GOOGLE_EVERGREEN",
+      ];
+      const apiProvider = googleApiProviders.includes(details.apiProvider)
+        ? inferredProvider || details.apiProvider : details.apiProvider;
+      const isAnthropicVertex = apiProvider === 26 || apiProvider === "API_PROVIDER_ANTHROPIC_VERTEX";
+      // IsGeminiTarget is independent of the forced declaration format.
+      const isGemini = [
+        0, "MODEL_PROVIDER_UNSPECIFIED",
+        1, "MODEL_PROVIDER_ANTIGRAVITY",
+        4, "MODEL_PROVIDER_GOOGLE",
+      ].includes(details.modelProvider) && googleApiProviders.includes(apiProvider);
       const enabled =
-        details.supportsThinking &&
-        (model.thinking?.requiresEffort === true ||
-          (!options?.disableReasoning && !options?.forceReasoningOff));
-      const effort = options?.reasoning;
-      // Options level wins over the roster level, which wins over its budget.
+        details.supportsThinking && (accountModel.thinking?.requiresEffort === true || !reasoningOff);
+      // An explicit level uses the same clamped effort as routing. The public
+      // Gemini mapper uses lowercase xhigh; CCPA's proto enum uses uppercase.
       const level =
-        enabled && effort && model.thinking?.mode === "google-level"
-          ? mapEffortToGoogleThinkingLevel(effort, model)
+        enabled && requestedEffort && effort && accountModel.thinking?.mode === "google-level"
+          ? mapEffortToGoogleThinkingLevel(effort, accountModel).toUpperCase()
           : details.thinkingLevel;
       const thinkingConfig = {
-        ...(enabled ? { includeThoughts: true } : {}),
+        includeThoughts: enabled,
         ...(level
           ? { thinkingLevel: level }
           : { thinkingBudget: enabled ? details.thinkingBudget : details.minThinkingBudget }),
@@ -365,14 +508,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
           parts.push({ functionResponse: response });
           if (previousWasTool) contents[contents.length - 1]?.parts.push(...parts);
           else
-            contents.push({
-              role:
-                details.apiProvider === 26 ||
-                details.apiProvider === "API_PROVIDER_ANTHROPIC_VERTEX"
-                  ? "user"
-                  : "model",
-              parts,
-            });
+            contents.push({ role: isAnthropicVertex ? "user" : "model", parts });
           previousWasTool = true;
           continue;
         }
@@ -411,9 +547,18 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
               });
             }
           }
-          if (parts.length && details.supportsThinking && messageSignature) {
-            const target = parts.find((value) => !value.thought) ?? parts[0];
-            if (target) target.thoughtSignature = messageSignature;
+          const firstPart = parts[0];
+          if (firstPart && details.supportsThinking) {
+            const firstCall = parts.find((value) => value.functionCall);
+            const hasCallSignature = parts.some((value) => value.functionCall && value.thoughtSignature);
+            if (messageSignature) {
+              const target = parts.find((value) => !value.thought && !value.functionCall) ?? firstCall ?? firstPart;
+              if (!target.thoughtSignature) target.thoughtSignature = messageSignature;
+            }
+            // BuildRequest scans call signatures before attaching the message signature,
+            // then marks only the first call if it still lacks a signature.
+            if (isGemini && firstCall && !hasCallSignature && !firstCall.thoughtSignature)
+              firstCall.thoughtSignature = skipThoughtSignature;
           }
         } else if (typeof message.content === "string") {
           if (message.content) parts.push({ text: message.content });
@@ -430,9 +575,29 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         if (parts.length)
           contents.push({ role: message.role === "assistant" ? "model" : "user", parts });
       }
-      const request = {
-        ...parsed.request,
-        labels: { ...parsed.request.labels, model_enum: details.model },
+      const session = requestState(options?.providerSessionState);
+      const { agentId, trajectoryId, lastExecutionId } = session;
+      const step = session.stepIndex = Math.max(context.messages.length, session.stepIndex + 1);
+      const isClaude = accountModel.identity.class === "anthropic";
+      const tools = context.tools?.flatMap((tool) =>
+        routes.declarations(tool).map(({ name, description, parameters }) => ({
+          functionDeclarations: [{ name, description, parameters: json.parse(parameters) }],
+        })),
+      );
+      const request: z.infer<typeof envelope>["request"] = {
+        labels: {
+          cascade_id: agentId,
+          ...(lastExecutionId ? { last_execution_id: lastExecutionId } : {}),
+          last_step_index: String(step - 1),
+          model_enum: details.model,
+          request_id: `${trajectoryId}-${session.requestCount++}`,
+          root_cascade_id: options?.parentSessionId ?? agentId,
+          trajectory_id: trajectoryId,
+          used_claude: String(isClaude),
+          used_claude_conservative: String(isClaude),
+          used_non_gemini_model: String(accountModel.identity.class !== "gemini"),
+        },
+        sessionId: "-3750763034362895579", // FNV-1a of the native empty session-source slot.
         generationConfig: {
           ...(maxOutputTokens ? { maxOutputTokens } : {}),
           thinkingConfig,
@@ -448,21 +613,15 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
           ],
         },
         ...(contents.length ? { contents } : {}),
-        tools: context.tools?.flatMap((tool) =>
-          routes.declarations(tool).map(({ name, description, parameters }) => ({
-            functionDeclarations: [{ name, description, parameters: z.json().parse(parameters) }],
-          })),
-        ),
+        ...(tools?.length ? { tools } : {}),
       };
-      if (!contents.length) delete request.contents;
-      // Replace the inherited tool policy even when no declarations are present.
-      delete request.toolConfig;
+      // An explicit tool policy applies even when no declarations are present.
       const choice = options?.toolChoice;
       if (choice) {
         let mode: string;
         let allowedFunctionNames: string[] | undefined;
         if (typeof choice === "string") {
-          if (choice === "auto") mode = "VALIDATED";
+          if (choice === "auto") mode = isGemini ? "VALIDATED" : "AUTO";
           else if (choice === "required" || choice === "any") mode = "ANY";
           else if (choice === "none") mode = "NONE";
           else throw new ConfigurationError(`Unsupported native tool choice: ${String(choice)}`);
@@ -477,13 +636,192 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
           functionCallingConfig: { mode, ...(allowedFunctionNames ? { allowedFunctionNames } : {}) },
         };
       }
-      const native = nativeWireRequest({ ...parsed, request });
-      return nativeSystemInstruction(
+      // The actual CLI caller forces BuildRequest's proto-schema option.
+      const native = nativeWireRequest({
+        project,
+        requestId: `agent/${agentId}/${Date.now()}/${trajectoryId}/${step}`,
+        model: wireModelId,
+        userAgent: "antigravity",
+        requestType: "agent",
+        request,
+      }, "typed");
+      const payload = nativeSystemInstruction(
         (await options?.onPayload?.(native, model)) ?? native,
         model.provider === "google-antigravity",
       );
-    },
-  });
+      const url = `${accountModel.baseUrl.replace(/\/+$/, "")}/v1internal:streamGenerateContent?alt=sse`;
+      const headers: Record<string, string> = {
+        Authorization: authorization,
+        "Content-Type": "application/json",
+        "User-Agent": antigravityUserAgent(),
+        "Accept-Encoding": "gzip",
+      };
+      // Keep the native optional context headers, not public inference/auth headers.
+      const callerHeaders = new Headers(accountModel.headers);
+      new Headers(options?.headers).forEach((value, name) => callerHeaders.set(name, value));
+      for (const name of ["X-Goog-Request-Reason", "X-Aicode-Account-Track", "X-Goog-User-Project"]) {
+        const value = callerHeaders.get(name);
+        if (value) headers[name] = value;
+      }
+      rawRequestDump = { provider: model.provider, api: API_ID, model: model.id, method: "POST", url, body: payload, headers };
+      const body = JSON.stringify(payload);
+      const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs(defaultTimeoutMs);
+      const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ??
+        getStreamFirstEventTimeoutMs(idleTimeoutMs, defaultTimeoutMs);
+      const onSseEvent = options?.onSseEvent;
+      const chunks = async (requestBody: string, maxAttempts: number) => {
+        let response: Response;
+        let clearWatchdog: (() => void) | undefined;
+        try {
+          response = await fetchWithRetry(url, {
+            method: "POST",
+            headers,
+            body: requestBody,
+            signal,
+            prepareInit: () => {
+              clearWatchdog?.();
+              const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs);
+              clearWatchdog = watchdog.clear;
+              return { signal: watchdog.signal ?? null };
+            },
+            maxAttempts,
+            defaultDelayMs: (attempt) => 1000 * 2 ** attempt,
+            maxDelayMs: options?.maxRetryDelayMs ?? 4 * 60_000,
+            shouldRetryResponse: (response) => getShouldRetryFromHeaders(response.headers) !== false,
+            onRetry: (retry) => notifyProviderRetry(options, model, retry),
+            fetch,
+            timeout: false,
+          });
+          if (!response.ok) {
+            // Headers already carry the HTTP failure; the diagnostic body can be truncated.
+            const text = await response.text().catch(() => "");
+            signal.throwIfAborted();
+            throw new AIError.GoogleApiError(
+              `Cloud Code Assist API error (${response.status}): ${extractGoogleErrorMessage(text, response.status, response.headers.get("content-type"))}`,
+              response.status,
+              { headers: response.headers },
+            );
+          }
+        } finally {
+          clearWatchdog?.();
+        }
+        const streamBody = response.body;
+        if (!streamBody)
+          throw new AIError.ProviderResponseError("Cloud Code Assist returned an empty response body", {
+            provider: model.provider, kind: "empty-body",
+          });
+        try {
+          await notifyProviderResponse(options, response, model, googleStreamRequestId(response));
+        } catch (error) {
+          await streamBody.cancel().catch(() => {});
+          throw error;
+        }
+        // Native ccpahttp times body reads, not semantic text/tool progress.
+        const guardedReads = iterateWithIdleTimeout(
+          abortableSource(streamBody, signal),
+          {
+            idleTimeoutMs: idleTimeoutMs ?? 0,
+            firstItemTimeoutMs: firstEventTimeoutMs ?? 0,
+            errorMessage: idleTimeoutError,
+            firstItemErrorMessage: firstEventTimeoutError,
+            onIdle: onStall,
+            onFirstItemTimeout: () => abort.abortLocally(new AIError.StreamTimeoutError(firstEventTimeoutError)),
+            abortSignal: signal,
+          },
+        );
+        // Pull only on demand so parser shutdown never queues behind a prefetched read.
+        const guardedBody = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const chunk = await guardedReads.next();
+            if (chunk.done) controller.close();
+            else controller.enqueue(chunk.value);
+          },
+          async cancel() {
+            await guardedReads.return(undefined);
+          },
+        }, { highWaterMark: 0 });
+        return readSseJson<CcpaChunk>(guardedBody, signal,
+          onSseEvent ? (event) => onSseEvent(rawSseEvent(event), model) : undefined);
+      };
+
+      let responseId: string | undefined;
+      for (let attempt = 0; ; attempt++) {
+        const segments = followGoogleContinuations(await chunks(body, attempt === 0 ? 4 : 1), (chunk) => chunk.response,
+          (continuationToken) => {
+            // CCPA places the continuation token inside the generateContent request.
+            if (!payload || typeof payload !== "object" || !("request" in payload) ||
+              !payload.request || typeof payload.request !== "object")
+              throw new ConfigurationError("Cannot resume a Cloud Code Assist stream without a request object.");
+            return chunks(JSON.stringify({
+              ...payload, requestId: randomUUID(), request: { ...payload.request, continuationToken },
+            }), CONTINUATION_MAX_ATTEMPTS);
+          });
+        if (attempt === 0) source.push({ type: "start", partial: responseMessage });
+        await consumeGoogleStream({
+          googleStream: (async function* () {
+            for await (const chunk of segments) {
+              if (chunk.error) yield { error: chunk.error };
+              else if (chunk.response) {
+                responseId = chunk.response.responseId || responseId;
+                yield chunk.response;
+              }
+            }
+          })(),
+          output: responseMessage,
+          stream: source,
+          // The shared decoder only uses the model for provider metadata and usage cost.
+          model: model as Model<"google-generative-ai">,
+          options: { signal },
+          onFirstToken: () => { firstTokenTime ??= performance.now(); },
+        });
+        if (responseMessage.stopReason !== "stop" || hasMeaningfulGoogleContent(responseMessage) ||
+          options?.acceptEmptyResponse === true) break;
+        const thoughtOnly = responseMessage.content.some((block) =>
+          block.type === "thinking" && (block.thinking.trim() || block.thinkingSignature));
+        if (thoughtOnly || attempt >= MAX_EMPTY_STREAM_RETRIES)
+          throw new AIError.ProviderResponseError(thoughtOnly
+            ? "Cloud Code Assist returned a thought-only response without final output"
+            : "Cloud Code Assist returned an empty response", {
+            provider: model.provider, kind: thoughtOnly ? "empty-output" : "empty-body",
+          });
+        signal.throwIfAborted();
+        const delayMs = EMPTY_STREAM_BASE_DELAY_MS * 2 ** attempt;
+        notifyProviderRetry(options, model, {
+          attempt: attempt + 1,
+          maxAttempts: MAX_EMPTY_STREAM_RETRIES + 1,
+          reason: "empty completion",
+          delayMs,
+        });
+        await waitForRetry(options?.providerRetryWait, delayMs, signal);
+        signal.throwIfAborted();
+        // A cancelled wait leaves this usage on the terminal result instead.
+        if (responseMessage.usage.totalTokens > 0 || responseMessage.usage.aiu !== undefined) {
+          try {
+            options?.onDiscardedAttempt?.(structuredClone(responseMessage), "empty-completion");
+          } catch {
+            // An accounting observer must not fail the replacement.
+          }
+        }
+        responseMessage.content = [];
+        responseMessage.usage = initialUsage;
+        responseId = undefined;
+      }
+      assertStreamSucceeded(responseMessage, model.provider, "output");
+      session.lastExecutionId = responseId;
+      finishStream(source, responseMessage, responseMessage.stopReason, startTime, firstTokenTime);
+    } catch (error) {
+      const result = await AIError.finalize(error, {
+        api: API_ID,
+        provider: model.provider,
+        model: model.id,
+        abortTracker: abort,
+        ...(rawRequestDump ? { rawRequestDump } : {}),
+      });
+      failStream(source, responseMessage, result, startTime, firstTokenTime);
+    } finally {
+      stallSignal?.removeEventListener("abort", onStall);
+    }
+  })();
   const output = createAssistantMessageEventStream();
   const restoredCalls = new WeakMap<ToolCall, Promise<ToolCall>>();
   const restoreCall = async (block: ToolCall): Promise<ToolCall> => {

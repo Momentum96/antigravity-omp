@@ -9,17 +9,22 @@ import {
   type Tool,
 } from "@oh-my-pi/pi-ai";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getSupportedEfforts, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { loadExtension } from "./extension-fixture";
+import { fixtureRoster, loadExtension } from "./extension-fixture";
 import { rememberNativeModels } from "./native-models";
 import { agyBody } from "./prompts/agy";
+import { API_ID } from "./stream";
 import { toolContracts } from "./tool-contracts";
 import { envelope } from "./wire";
 
 const geminiPresetTag = "AGY_MODEL_PRESET";
+const nativeUnsignedSignature = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 
 const image = {
   type: "image" as const,
@@ -31,7 +36,7 @@ const image = {
 function assistant(content: AssistantMessage["content"]): AssistantMessage {
   return {
     role: "assistant",
-    api: "google-gemini-cli",
+    api: API_ID,
     provider: "google-antigravity",
     model: "gemini-3.8-flash",
     content,
@@ -60,8 +65,9 @@ async function capture(
   details: Record<string, unknown> = {},
   modelId = "gemini-3.8-flash",
   response = 'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}}\n\n',
+  alias?: string,
 ) {
-  const { models, projected, payloadHook } = await loadExtension();
+  const { projected, payloadHook } = await loadExtension();
   const source = projected.find((model) => model.id === modelId);
   if (!source) throw new Error("Missing fixture model");
   const row = {
@@ -72,20 +78,31 @@ async function capture(
     thinkingBudget: 1000,
     ...details,
   };
-  const wireIds = Object.keys(models.find(({ id }) => id === modelId)?.antigravityWireProfiles ?? {});
-  rememberNativeModels("Bearer local-test-token", {
-    models: Object.fromEntries([modelId, ...wireIds].map((id) => [id, row])),
-  });
   let body: unknown;
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1internal:fetchAvailableModels") return Response.json({ models: {} });
+      if (url.pathname !== "/v1internal:streamGenerateContent" || url.search !== "?alt=sse")
+        return new Response(null, { status: 404 });
       body = await request.json();
       return new Response(response, { headers: { "Content-Type": "text/event-stream" } });
     },
   });
   try {
-    const model = { ...source, baseUrl: server.url.origin };
+    const spec = toModelSpec(source);
+    const { thinking: _thinking, ...plain } = spec;
+    const model = buildModel({
+      ...(alias ? { ...plain, id: alias, requestModelId: alias } : spec),
+      baseUrl: server.url.origin,
+    });
+    const wireIds = [resolveWireModelId(model, undefined),
+      ...getSupportedEfforts(model).map((effort) => resolveWireModelId(model, effort))];
+    rememberNativeModels("Bearer local-test-token", {
+      models: Object.fromEntries(wireIds.map((id) => [id, row])),
+    }, model.baseUrl);
     const stream = streamSimple(model, context, {
       apiKey: JSON.stringify({ token: "local-test-token", projectId: "test-project" }),
       ...options,
@@ -112,7 +129,13 @@ test("uses the selected account roster and preserves explicit total output limit
   const { body, result } = await capture(
     { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] },
     { reasoning, maxTokens: 2048 },
-    { model: "MODEL_PLACEHOLDER_M318", maxOutputTokens: 98765, thinkingBudget: -1 },
+    {
+      model: "MODEL_PLACEHOLDER_M318",
+      maxOutputTokens: 98765,
+      thinkingBudget: -1,
+      vertexModelId: "unused-vertex-id",
+      chatModelName: "unexposed-override",
+    },
   );
   expect(result.content).toContainEqual({ type: "text", text: "OK" });
   expect(body).toMatchObject({
@@ -128,12 +151,56 @@ test("uses the selected account roster and preserves explicit total output limit
 });
 
 test.each([
+  { name: "tiered-only", members: ["tiered-high", "tiered-xhigh"], wire: "tiered-xhigh", level: "XHIGH" },
+  { name: "mixed", members: ["high", "tiered-high", "tiered-xhigh"], wire: "tiered-xhigh", level: "XHIGH" },
+  { name: "high-only", members: ["tiered-high"], wire: "tiered-high", level: "HIGH" },
+])("keeps the native level and live Hydrogen model in sync ($name)", async ({ members, wire, level }) => {
+  const prefix = "gemini-4-hydrogen";
+  const token = "hydrogen-request-fixture";
+  const projectId = "hydrogen-project";
+  const { projected } = await loadExtension([{
+    token, projectId, accountId: "hydrogen",
+    roster: { models: Object.fromEntries(members.map((member) => [`${prefix}-${member}`, {
+      ...fixtureRoster.models["gemini-4-argon-high"],
+      model: member,
+    }])) },
+  }]);
+  const model = projected.find(({ id }) => id === prefix);
+  if (!model) throw new Error("Missing Hydrogen fixture model");
+  const reasoning = THINKING_EFFORTS.find((effort) => effort === "xhigh");
+  if (!reasoning) throw new Error("Missing xhigh thinking effort");
+  const requests: unknown[] = [];
+  const stream = streamSimple(model, {
+    messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
+  }, {
+    apiKey: JSON.stringify({ token, projectId }),
+    reasoning,
+    async fetch(input, init) {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.href).toBe(`${model.baseUrl}/v1internal:streamGenerateContent?alt=sse`);
+      requests.push(await new Response(init?.body).json());
+      return new Response(sse([{ text: "OK" }]), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  expect(await stream.result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: "OK" }] });
+  expect(requests).toEqual([expect.objectContaining({
+    model: `${prefix}-${wire}`,
+    request: expect.objectContaining({
+      labels: expect.objectContaining({ model_enum: wire }),
+      generationConfig: expect.objectContaining({
+        thinkingConfig: { includeThoughts: true, thinkingLevel: level },
+      }),
+    }),
+  })]);
+});
+
+test.each([
   { choice: "none" as const, mode: "NONE" },
   { choice: "auto" as const, mode: "VALIDATED" },
   { choice: "required" as const, mode: "ANY" },
 ])("retains explicit $choice even without tool declarations", async ({ choice, mode }) => {
   const { body, result } = await capture(
-    { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] },
+    { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }], tools: [] },
     { toolChoice: choice },
   );
   expect(result.stopReason).toBe("stop");
@@ -146,6 +213,136 @@ test.each([
   ]);
 });
 
+const providerCases: {
+  modelId: string;
+  apiProvider: string | number;
+  modelProvider?: string | number;
+  mode: 1 | 5;
+}[] = [
+  { modelId: "hydrogen", apiProvider: 0, mode: 5 },
+  { modelId: "neon", apiProvider: "API_PROVIDER_INTERNAL", modelProvider: "MODEL_PROVIDER_ANTIGRAVITY", mode: 5 },
+  { modelId: "neon", apiProvider: 24, modelProvider: "MODEL_PROVIDER_OPENAI", mode: 1 },
+  { modelId: "neon", apiProvider: 24, modelProvider: 4, mode: 5 },
+  { modelId: "neon", apiProvider: 24, modelProvider: 777, mode: 1 },
+  { modelId: "neon", apiProvider: 24, mode: 5 },
+  { modelId: "carbon", apiProvider: "API_PROVIDER_GOOGLE_GEMINI", mode: 5 },
+  { modelId: "carbon", apiProvider: 777, mode: 1 },
+  { modelId: "gemini-4-argon", apiProvider: 3, mode: 5 },
+  { modelId: "gemini-4-argon", apiProvider: "API_PROVIDER_GOOGLE_VERTEX", mode: 5 },
+  { modelId: "gemini-4-argon", apiProvider: 24, mode: 5 },
+  { modelId: "gemini-4-argon", apiProvider: "API_PROVIDER_GOOGLE_GEMINI", mode: 5 },
+  { modelId: "gemini-4-argon", apiProvider: 30, mode: 5 },
+  { modelId: "gemini-4-argon", apiProvider: "API_PROVIDER_GOOGLE_EVERGREEN", mode: 5 },
+  { modelId: "gemini-4-argon", apiProvider: 0, mode: 5 },
+  { modelId: "hydrogen", apiProvider: 26, mode: 1 },
+  { modelId: "claude-sonnet-5-5", apiProvider: "API_PROVIDER_ANTHROPIC_VERTEX", mode: 1 },
+  { modelId: "gpt-oss-120b", apiProvider: 31, mode: 1 },
+  { modelId: "gpt-oss-120b", apiProvider: "API_PROVIDER_OPENAI_VERTEX", mode: 1 },
+  { modelId: "gpt-oss-120b", apiProvider: 32, mode: 1 },
+  { modelId: "gpt-oss-120b", apiProvider: "API_PROVIDER_OPENAI_RESPONSES_VERTEX", mode: 1 },
+  // Exact native InferAPIProviderFromModelName rules: a recognized family in the
+  // outgoing model id selects the provider before the roster's generic API enum.
+  { modelId: "claude-sonnet-5-5", apiProvider: 0, mode: 1 },
+  { modelId: "folder/fable-test", apiProvider: 24, mode: 1 },
+  { modelId: "folder/opus-test", apiProvider: 3, mode: 1 },
+  { modelId: "folder/sonnet-test", apiProvider: 24, mode: 1 },
+  { modelId: "folder/haiku-test", apiProvider: 30, mode: 1 },
+  { modelId: "anthropic/custom", apiProvider: 0, mode: 1 },
+  { modelId: "folder/anthropic/custom", apiProvider: 0, mode: 1 },
+  { modelId: "folder/gpt-test", apiProvider: 0, mode: 1 },
+  { modelId: "folder/o1-test", apiProvider: 0, mode: 1 },
+  { modelId: "folder/o3-test", apiProvider: 0, mode: 1 },
+  { modelId: "folder/o4-test", apiProvider: 0, mode: 1 },
+  { modelId: "folder/glm-test", apiProvider: 0, mode: 1 },
+  { modelId: "folder/kimi-test", apiProvider: 0, mode: 1 },
+  { modelId: "openai/custom", apiProvider: 0, mode: 1 },
+  { modelId: "folder/openai/custom", apiProvider: 0, mode: 1 },
+  { modelId: "preclaudepost", apiProvider: 0, mode: 1 },
+  { modelId: "  FOLDER/CLAUDE-TEST  ", apiProvider: 0, mode: 1 },
+  { modelId: "fable", apiProvider: 0, mode: 5 },
+];
+
+test.each(providerCases)("sends auto mode $mode from roster providers $apiProvider/$modelProvider ($modelId) with typed output", async ({ modelId, apiProvider, modelProvider, mode }) => {
+  const { body, result } = await capture(
+    {
+      messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
+      tools: [{
+        name: "inspect",
+        description: "Inspect",
+        parameters: { type: "object", properties: { path: { type: "string" } } },
+      }],
+    },
+    { toolChoice: "auto" },
+    { apiProvider, modelProvider, thinkingLevel: 5 },
+    "gemini-3.8-flash",
+    undefined,
+    modelId,
+  );
+  expect(result.stopReason).toBe("stop");
+  expect(body).toHaveProperty("model", modelId);
+  expect(body).toHaveProperty("request.toolConfig.functionCallingConfig.mode", mode);
+  expect(body).toHaveProperty("request.tools", [{
+    functionDeclarations: [{
+      name: "inspect",
+      description: "Inspect",
+      parameters: { type: 6, properties: { path: { type: 1 } } },
+    }],
+  }]);
+});
+
+test.each(providerCases)("sends typed schemas for ApiProvider $apiProvider and ModelProvider $modelProvider ($modelId)", async ({ modelId, apiProvider, modelProvider }) => {
+  const query = { type: "string", enum: ["auto", 7, false, null], nullable: true };
+  const fallback = { name: "fallback", required: ["data", "data"] };
+  const namedMode = {
+    type: "object",
+    properties: { name: { type: "string" } },
+    required: ["name", "name"],
+  };
+  const mode = { anyOf: [namedMode, { type: ["string", "null"] }], default: fallback };
+  const parameters = {
+    type: "object",
+    title: "Inspect options",
+    example: { query: "auto" },
+    propertyOrdering: ["query", "mode"],
+    minProperties: 1,
+    maxProperties: 2,
+    additionalProperties: false,
+    required: ["query", "query", "missing"],
+    properties: { query, mode },
+  };
+  const { body, result } = await capture(
+    {
+      messages: [{ role: "user", content: "Inspect", timestamp: 0 }],
+      tools: [{ name: "inspect", description: "Inspect", parameters }],
+    },
+    undefined,
+    { apiProvider, modelProvider },
+    "gemini-3.8-flash",
+    undefined,
+    modelId,
+  );
+  expect(result.stopReason).toBe("stop");
+  expect(body).toHaveProperty("model", modelId);
+  const schemaFields = {
+    parameters: {
+      type: "OBJECT",
+      title: "Inspect options",
+      example: { query: "auto" },
+      propertyOrdering: ["query", "mode"],
+      minProperties: "1",
+      maxProperties: "2",
+      required: ["query"],
+      properties: {
+        query: { type: "STRING", enum: ["auto", "7", "false"], nullable: true },
+        mode: { default: fallback },
+      },
+    },
+  };
+  expect(body).toHaveProperty("request.tools", [
+    { functionDeclarations: [{ name: "inspect", description: "Inspect", ...schemaFields }] },
+  ]);
+});
+
 test("does not borrow a different account's native metadata", async () => {
   const { body, result } = await capture(
     { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] },
@@ -153,10 +350,10 @@ test("does not borrow a different account's native metadata", async () => {
   );
   expect(body).toBeUndefined();
   expect(result.stopReason).toBe("error");
-  expect(result.errorMessage).toContain("Native Antigravity metadata");
+  expect(result.errorMessage).toContain("This Antigravity account does not advertise gemini-3.8-flash.");
 });
 
-test("converts original schemas without inherited CCA combiner or nullable rewriting", async () => {
+test("preserves Gemini schemas as native typed parameters without inherited CCA combiner or nullable rewriting", async () => {
   const { body, result } = await capture(
     {
       messages: [{ role: "user", content: "Inspect", timestamp: 0 }],
@@ -166,7 +363,7 @@ test("converts original schemas without inherited CCA combiner or nullable rewri
           description: "",
           parameters: {
             type: "object",
-            title: "Dropped title",
+            title: "Preserved title",
             additionalProperties: false,
             required: ["choice", "free", "nonexistent"],
             properties: {
@@ -199,11 +396,12 @@ test("converts original schemas without inherited CCA combiner or nullable rewri
           name: "inspect",
           parameters: {
             type: 6,
+            title: "Preserved title",
             required: ["choice", "free"],
             properties: {
-              choice: { default: null },
+              choice: { nullable: true, default: null },
               free: {},
-              value: { type: 1, enum: ["x", ""], minLength: "3", default: "" },
+              value: { type: 1, enum: ["x", "9"], minLength: "3", default: "" },
             },
           },
         },
@@ -212,10 +410,44 @@ test("converts original schemas without inherited CCA combiner or nullable rewri
   ]);
 });
 
+test("preserves own __proto__ keys in Gemini tool schemas and call arguments", async () => {
+  const parameters = {
+    type: "object",
+    properties: { ["__proto__"]: { type: "string" } },
+    required: ["__proto__"],
+  };
+  const args = { ["__proto__"]: "own application value" };
+  const { body, result } = await capture({
+    tools: [{ name: "inspect", description: "Inspect", parameters }],
+    messages: [assistant([{ type: "toolCall", name: "inspect", id: "previous", arguments: args }])],
+  }, undefined, {}, "gemini-3.8-flash", sse([{ functionCall: { id: "next", name: "inspect", args } }]));
+
+  expect(body).toHaveProperty("request.tools", [{
+    functionDeclarations: [{
+      name: "inspect",
+      description: "Inspect",
+      parameters: {
+        type: "OBJECT",
+        properties: { ["__proto__"]: { type: "STRING" } },
+        required: ["__proto__"],
+      },
+    }],
+  }]);
+  const payload = envelope.parse(body);
+  expect(JSON.stringify(payload.request.contents)).toContain(`"args":${JSON.stringify(args)}`);
+  expect(result.stopReason).toBe("toolUse");
+  expect(JSON.stringify(result.content)).toContain(`"arguments":${JSON.stringify(args)}`);
+});
+
 test.each([
+  { apiProvider: 0, role: "model" },
+  { apiProvider: 777, role: "model" },
   { apiProvider: 24, role: "model" },
   { apiProvider: 26, role: "user" },
-])("replays native tool results for ApiProvider $apiProvider", async ({ apiProvider, role }) => {
+  { apiProvider: 0, alias: "claude-native-selector", role: "user" },
+  { apiProvider: 0, alias: "folder/gpt-native-selector", role: "model" },
+  { apiProvider: 777, alias: "claude-native-selector", role: "model" },
+])("preserves call signatures and native result roles for ApiProvider $apiProvider ($alias)", async ({ apiProvider, role, alias }) => {
   const { body, result } = await capture(
     {
       messages: [
@@ -236,6 +468,7 @@ test.each([
           toolCallId: "call/one",
           toolName: "outdated-name",
           content: [image],
+          details: { output: { kind: "display-only metadata" } },
           isError: false,
           timestamp: 0,
         },
@@ -251,6 +484,9 @@ test.each([
     },
     undefined,
     { apiProvider },
+    "gemini-3.8-flash",
+    undefined,
+    alias,
   );
   expect(result.stopReason).toBe("stop");
   expect(body).toHaveProperty("request.systemInstruction", { role: "user", parts: [{ text: "" }] });
@@ -262,7 +498,7 @@ test.each([
         { text: " Plan ", thought: true },
         {
           functionCall: { id: "call/one", name: "inspect", args: { type: "object" } },
-          thoughtSignature: "c2ln",
+          thoughtSignature: "Y2FsbA==",
         },
         { functionCall: { id: "call/two", name: "read", args: {} } },
       ],
@@ -284,22 +520,98 @@ test.each([
   ]);
 });
 
-test("drops unsigned thought replay without circulation and does not synthesize signatures", async () => {
+test.each([
+  { apiProvider: 24, modelId: "gemini-4-argon" },
+  { apiProvider: "API_PROVIDER_OPENAI_RESPONSES_VERTEX", modelId: "gpt-oss-120b" },
+])("attaches $modelId message signatures to replayed text even when the host call precedes it", async ({ apiProvider, modelId }) => {
+  const { body, result } = await capture(
+    {
+      messages: [
+        assistant([
+          { type: "thinking", thinking: "Plan", thinkingSignature: "c2ln" },
+          {
+            type: "toolCall",
+            id: "one",
+            name: "inspect",
+            arguments: {},
+            thoughtSignature: "Y2FsbA==",
+          },
+          { type: "text", text: "Checking" },
+        ]),
+        {
+          role: "toolResult",
+          toolCallId: "one",
+          toolName: "inspect",
+          content: [{ type: "text", text: "Done" }],
+          isError: false,
+          timestamp: 0,
+        },
+        assistant([
+          { type: "thinking", thinking: "Check again", thinkingSignature: "c2ln" },
+          { type: "toolCall", id: "two", name: "inspect", arguments: {} },
+        ]),
+      ],
+    },
+    undefined,
+    { apiProvider },
+    "gemini-3.8-flash",
+    undefined,
+    modelId,
+  );
+  expect(result.stopReason).toBe("stop");
+  expect(body).toHaveProperty("model", modelId);
+  expect(body).toHaveProperty("request.contents", [
+    {
+      role: "model",
+      parts: [
+        { text: "Plan", thought: true },
+        { text: "Checking", thoughtSignature: "c2ln" },
+        {
+          functionCall: { id: "one", name: "inspect", args: {} },
+          thoughtSignature: "Y2FsbA==",
+        },
+      ],
+    },
+    {
+      role: "model",
+      parts: [{ functionResponse: { id: "one", name: "inspect", response: { output: "Done" } } }],
+    },
+    {
+      role: "model",
+      parts: [
+        { text: "Check again", thought: true },
+        { functionCall: { id: "two", name: "inspect", args: {} }, thoughtSignature: "c2ln" },
+      ],
+    },
+  ]);
+});
+
+test.each([
+  { apiProvider: 24, unsignedSignature: nativeUnsignedSignature },
+  { apiProvider: 26, unsignedSignature: undefined },
+])("drops unsigned thought replay and marks only the first unsigned call for Gemini ($apiProvider)", async ({ apiProvider, unsignedSignature }) => {
   const { body, result } = await capture({
     messages: [
       assistant([
         { type: "thinking", thinking: "private plan" },
         { type: "text", text: "done" },
         { type: "toolCall", id: "call", name: "read", arguments: {} },
+        { type: "toolCall", id: "second", name: "inspect", arguments: {} },
       ]),
+      assistant([{ type: "text", text: "No tool call" }]),
     ],
-  });
+  }, undefined, { apiProvider });
   expect(result.stopReason).toBe("stop");
   expect(body).toHaveProperty("request.contents", [
     {
       role: "model",
-      parts: [{ text: "done" }, { functionCall: { id: "call", name: "read", args: {} } }],
+      parts: [
+        { text: "done" },
+        { functionCall: { id: "call", name: "read", args: {} }, ...(unsignedSignature ? { thoughtSignature: unsignedSignature } : {}) },
+        { functionCall: { id: "second", name: "inspect", args: {} } },
+      ],
     },
+    { role: "model", parts: [{ text: "No tool call" }] },
   ]);
 });
 
@@ -313,7 +625,7 @@ test("retains unsigned thought replay when the roster enables circulation", asyn
   expect(body).toHaveProperty("request.contents", [
     { role: "model", parts: [{ text: " Plan ", thought: true }] },
   ]);
-  expect(body).toHaveProperty("request.generationConfig.thinkingConfig", { thinkingBudget: 0 });
+  expect(body).toHaveProperty("request.generationConfig.thinkingConfig", { includeThoughts: false, thinkingBudget: 0 });
 });
 
 test("rejects an invalid encoded thought signature before generation", async () => {
@@ -1127,6 +1439,7 @@ test("replays only equivalent native searches and pairs both routes with their o
       role: "model",
       parts: cases.map(({ wire, wireArgs }, i) => ({
         functionCall: { id: `search/${i}`, name: wire, args: wireArgs },
+        ...(i === 0 ? { thoughtSignature: nativeUnsignedSignature } : {}),
       })),
     },
     {
@@ -1159,7 +1472,10 @@ test.each([true, false])("keeps literal read history regardless of whether the f
       { cwd },
     );
     expect(body).toHaveProperty("request.contents", [
-      { role: "model", parts: [{ functionCall: { id: "literal", name: "read", args: { path } } }] },
+      { role: "model", parts: [{
+        functionCall: { id: "literal", name: "read", args: { path } },
+        thoughtSignature: nativeUnsignedSignature,
+      }] },
       {
         role: "model",
         parts: [{ functionResponse: { id: "literal", name: "read", response: { output: text } } }],

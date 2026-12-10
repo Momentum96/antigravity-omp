@@ -3,9 +3,9 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import antigravityExtension from "./index";
 import { nativeAgentRequest, type ProtocolContext } from "./protocol";
-import { envelope, nativeWireRequest } from "./wire";
+import { envelope, json, nativeWireRequest } from "./wire";
 import { rememberNativeModels } from "./native-models";
-import { streamAntigravity } from "./stream";
+import { API_ID, streamAntigravity } from "./stream";
 
 const originalVersion = process.env.PI_AI_ANTIGRAVITY_VERSION;
 const originalCL = process.env.PI_AI_ANTIGRAVITY_CL;
@@ -28,7 +28,7 @@ test.each([
   ({ level, wireLevel, toolMode, schemaType }) => {
     const model = buildModel({
       provider: "google-antigravity",
-      api: "google-gemini-cli",
+      api: API_ID,
       id: "gemini-3.8-flash",
       name: "Flash",
       reasoning: true,
@@ -115,6 +115,7 @@ test.each([
           },
         }),
       ),
+      "typed",
     );
 
     expect(wire).toMatchObject({
@@ -179,8 +180,231 @@ test("leaves requests without an Antigravity chat model unchanged", () => {
   ).toBe(payload);
 });
 
+test.each([
+  { toolSchema: "json" as const, level: "HIGH", type: "OBJECT" },
+  { toolSchema: "json" as const, level: "MAX", type: 6 },
+  { toolSchema: "typed" as const, level: "HIGH", type: "OBJECT" },
+  { toolSchema: "typed" as const, level: "MAX", type: 6 },
+])("matches current native $toolSchema schema format at $level", ({ toolSchema, level, type }) => {
+  const payload = envelope.parse({
+    project: "p", model: "m", requestId: "r",
+    request: {
+      sessionId: "s", labels: {},
+      generationConfig: { thinkingConfig: { thinkingLevel: level } },
+      tools: [{ functionDeclarations: [{
+        name: "inspect",
+        parameters: {
+          type: "object", title: "Object title", nullable: true,
+          propertyOrdering: ["value", 9, "", "value", "missing"],
+          required: ["value", "value", "missing", 9],
+          minProperties: 1.9, maxProperties: 1e30,
+          minLength: -3, maxLength: 0.9,
+          example: { required: ["data", "data"] },
+          properties: {
+            value: {
+              type: "string",
+              enum: ["x", 9, true, false, null, {}, [], 1e-7, -1e21, -0],
+              default: null,
+              items: { type: "string", title: "Nested", nullable: true },
+            },
+            missing: false,
+          },
+        },
+      }] }],
+    },
+  });
+  const before = structuredClone(payload);
+  const wire = nativeWireRequest(payload, toolSchema);
+  expect(wire.request.tools).toEqual([{ functionDeclarations: [{
+    name: "inspect",
+    ...(toolSchema === "json" ? {
+      parametersJsonSchema: {
+        type: "object", title: "Object title", nullable: true,
+        propertyOrdering: ["value", 9, "", "value", "missing"],
+        required: ["value", "missing", 9],
+        minProperties: 1.9, maxProperties: 1e30,
+        minLength: -3, maxLength: 0.9,
+        example: { required: ["data", "data"] },
+        properties: {
+          value: {
+            type: "string",
+            enum: ["x", 9, true, false, null, {}, [], 1e-7, -1e21, -0],
+            default: null,
+            items: { type: "string", title: "Nested", nullable: true },
+          },
+          missing: false,
+        },
+      },
+    } : {
+      parameters: {
+        type, title: "Object title", nullable: true,
+        propertyOrdering: ["value", "", "value", "missing"],
+        required: ["value"], minProperties: "1", maxProperties: "9223372036854775807",
+        example: { required: ["data", "data"] },
+        properties: {
+          value: {
+            type: typeof type === "number" ? 1 : "STRING",
+            enum: ["x", "9", "true", "false", "0.0000001", "-1000000000000000000000", "-0"],
+            default: null,
+            items: {
+              type: typeof type === "number" ? 1 : "STRING",
+              title: "Nested", nullable: true,
+            },
+          },
+        },
+      },
+    }),
+  }] }]);
+  expect(payload).toEqual(before);
+});
+
+test.each([
+  { level: "HIGH", mode: "ANY" },
+  { level: "EXTRA_HIGH", mode: 2 },
+  { level: "MAX", mode: 2 },
+  { level: "XHIGH", mode: "ANY" },
+])("preserves raw JSON-schema values and selectively deduplicates required for $level", ({ level, mode }) => {
+  const payload = envelope.parse({
+    project: "p", model: "m", requestId: "r",
+    request: {
+      sessionId: "s", labels: {},
+      generationConfig: { thinkingConfig: { thinkingLevel: level } },
+      toolConfig: { functionCallingConfig: { mode: "ANY" } },
+      tools: [{ functionDeclarations: [{
+        name: "inspect",
+        parameters: {
+          type: ["object", "null"], additionalProperties: { required: ["a", "a"] },
+          required: ["missing", "missing", 7, 7, null, null],
+          properties: { branch: { required: ["p", "p"] } },
+          $defs: { branch: { required: ["d", "d"] } },
+          definitions: { branch: { required: ["e", "e"] } },
+          anyOf: [{ required: ["a", "a"] }],
+          oneOf: [{ required: ["o", "o"] }],
+          allOf: [{ required: ["l", "l"] }],
+          items: [{ required: ["i", "i"] }, { required: [] }],
+          enum: [7, true, null, { mode: "ANY", type: "object" }],
+          default: { required: ["data", "data"] },
+          example: { required: ["data", "data"] },
+          extension: { required: ["untouched", "untouched"] },
+        },
+      }] }],
+    },
+  });
+  const before = structuredClone(payload);
+  const wire = nativeWireRequest(payload, "json");
+  expect(wire.request.toolConfig?.functionCallingConfig.mode).toBe(mode);
+  expect(wire.request.tools).toEqual([{ functionDeclarations: [{
+    name: "inspect",
+    parametersJsonSchema: {
+      type: ["object", "null"], additionalProperties: { required: ["a"] },
+      required: ["missing", 7, 7, null, null],
+      properties: { branch: { required: ["p"] } },
+      $defs: { branch: { required: ["d"] } },
+      definitions: { branch: { required: ["e"] } },
+      anyOf: [{ required: ["a"] }], oneOf: [{ required: ["o"] }], allOf: [{ required: ["l"] }],
+      items: [{ required: ["i"] }, { required: [] }],
+      enum: [7, true, null, { mode: "ANY", type: "object" }],
+      default: { required: ["data", "data"] },
+      example: { required: ["data", "data"] },
+      extension: { required: ["untouched", "untouched"] },
+    },
+  }] }]);
+  expect(payload).toEqual(before);
+});
+
+test.each(["typed", "json"] as const)("matches decoded null/empty parameter and response schemas in %s mode", (toolSchema) => {
+  const payload = envelope.parse({
+    project: "p", model: "m", requestId: "r",
+    request: {
+      sessionId: "s", labels: {},
+      tools: [{ functionDeclarations: [
+        { name: "empty", parameters: {}, responseJsonSchema: {} },
+        { name: "null", parameters: null, responseJsonSchema: null },
+        { name: "false", parameters: {}, responseJsonSchema: false },
+        { name: "zero", parameters: {}, responseJsonSchema: 0 },
+        { name: "string", parameters: {}, responseJsonSchema: "" },
+        { name: "array", parameters: {}, responseJsonSchema: [{ required: ["a", "a"] }] },
+      ] }],
+    },
+  });
+  const wire = nativeWireRequest(payload, toolSchema);
+  const empty = toolSchema === "json" ? { parametersJsonSchema: {} } : { parameters: {} };
+  expect(wire.request.tools).toEqual([
+    { functionDeclarations: [{ name: "empty", ...empty }] },
+    { functionDeclarations: [{ name: "null", ...(toolSchema === "typed" ? { parameters: {} } : {}), responseJsonSchema: null }] },
+    { functionDeclarations: [{ name: "false", ...empty, responseJsonSchema: false }] },
+    { functionDeclarations: [{ name: "zero", ...empty, responseJsonSchema: 0 }] },
+    { functionDeclarations: [{ name: "string", ...empty, responseJsonSchema: "" }] },
+    { functionDeclarations: [{ name: "array", ...empty, responseJsonSchema: [{ required: ["a"] }] }] },
+  ]);
+  const declarations = wire.request.tools?.flatMap((tool) => tool.functionDeclarations) ?? [];
+  for (const declaration of declarations)
+    expect(declaration).not.toHaveProperty(toolSchema === "json" ? "parameters" : "parametersJsonSchema");
+});
+
+test.each(["typed", "json"] as const)("rejects non-object parameter schemas in %s mode", (toolSchema) => {
+  for (const parameters of [undefined, true, false, 0, "", []]) {
+    const payload = envelope.parse({
+      project: "p", model: "m", requestId: "r",
+      request: { sessionId: "s", labels: {}, tools: [{ functionDeclarations: [{ name: "inspect", parameters }] }] },
+    });
+    const before = structuredClone(payload);
+    expect(() => nativeWireRequest(payload, toolSchema)).toThrow("Native tool parameters must be an object or null");
+    expect(payload).toEqual(before);
+  }
+});
+
+test("preserves legal JSON member names without changing object prototypes", () => {
+  const input = JSON.parse('{"__proto__":{"value":1},"constructor":false,"toString":null}');
+  const parsed = json.parse(input);
+  expect(JSON.stringify(parsed)).toBe(JSON.stringify(input));
+  expect(Object.hasOwn(Object(parsed), "__proto__")).toBe(true);
+  expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+});
+
+test.each(["__proto__", "constructor", "toString"])("rejects inherited member names as native protobuf enums: %s", (mode) => {
+  const payload = envelope.parse({
+    project: "p", model: "m", requestId: "r",
+    request: {
+      sessionId: "s", labels: {},
+      generationConfig: { thinkingConfig: { thinkingLevel: "MAX" } },
+      toolConfig: { functionCallingConfig: { mode } },
+    },
+  });
+  expect(() => nativeWireRequest(payload, "typed")).toThrow(`Unknown native protobuf enum: ${mode}`);
+});
+
+test("validates values behind every JSON member name", () => {
+  const sparse: unknown[] = [];
+  sparse.length = 1;
+  for (const value of [undefined, () => {}, Symbol("value"), 1n, NaN, Infinity, new Date(), sparse]) {
+    expect(json.safeParse(value).success).toBe(false);
+    const input = Object.defineProperty({}, "__proto__", { value, enumerable: true });
+    expect(json.safeParse(input).success).toBe(false);
+  }
+  const input = Object.assign(Object.create(null), JSON.parse('{"__proto__":{"value":[null,true,1,"x"]}}'));
+  expect(JSON.stringify(json.parse(input))).toBe(JSON.stringify(input));
+});
+
+test("keeps schema definitions and references named __proto__ on the wire", () => {
+  const schema = JSON.parse('{"type":"object","$defs":{"__proto__":{"type":"object","properties":{"v":{"type":"string"}},"required":["v","v"]}},"properties":{"__proto__":{"$ref":"#/$defs/__proto__"}},"required":["__proto__","__proto__"],"default":{"__proto__":{"v":"data","required":["data","data"]}}}');
+  const expected = JSON.parse('{"type":"object","$defs":{"__proto__":{"type":"object","properties":{"v":{"type":"string"}},"required":["v"]}},"properties":{"__proto__":{"$ref":"#/$defs/__proto__"}},"required":["__proto__"],"default":{"__proto__":{"v":"data","required":["data","data"]}}}');
+  const payload = envelope.parse({
+    project: "p", model: "m", requestId: "r",
+    request: { sessionId: "s", labels: {}, tools: [{
+      functionDeclarations: [{ name: "inspect", parameters: schema, responseJsonSchema: schema }],
+    }] },
+  });
+  const wire = nativeWireRequest(payload, "json");
+  const declaration = wire.request.tools?.[0]?.functionDeclarations[0];
+  expect(JSON.stringify(declaration?.parametersJsonSchema)).toBe(JSON.stringify(expected));
+  expect(JSON.stringify(declaration?.responseJsonSchema)).toBe(JSON.stringify(expected));
+  expect(JSON.stringify(schema)).toContain('"required":["v","v"]');
+  expect(Object.getPrototypeOf(schema.$defs)).toBe(Object.prototype);
+});
+
 test("sends the audited native identity and agent envelope on an actual HTTP request", async () => {
-  // Recovered from the official agy 1.5.9 metadata and User-Agent assignments.
+  // Recovered from the official agy 1.5.27 formatter and build metadata.
   process.env.PI_AI_ANTIGRAVITY_VERSION = "2.26.0";
   process.env.PI_AI_ANTIGRAVITY_CL = "1005016104";
   let payloadHook: unknown;
@@ -213,7 +437,7 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
   try {
     const model = buildModel({
       provider: "google-antigravity",
-      api: "google-gemini-cli",
+      api: API_ID,
       id: "gemini-3.8-flash",
       name: "Gemini 3.8 Flash",
       baseUrl: server.url.origin,
@@ -231,7 +455,7 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
       models: {
         "gemini-3.8-flash": { model: "MODEL_PLACEHOLDER_M320", maxOutputTokens: 65536 },
       },
-    });
+    }, model.baseUrl);
     const stream = streamAntigravity(
       model,
       { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] },
@@ -247,7 +471,7 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
       if (event.type === "error") throw new Error(event.error.errorMessage);
     }
     expect(headers.get("user-agent")).toBe(
-      "antigravity/cli/1.5.9 (aidev_client; os_type=darwin; arch=arm64; cl=1021519450; auth_method=consumer)",
+      "antigravity/cli/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183; auth_method=consumer)",
     );
     expect(headers.has("accept")).toBe(false);
     expect(headers.has("anthropic-beta")).toBe(false);
@@ -260,7 +484,10 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
       },
     });
   } finally {
-    if (typeof shutdown === "function") shutdown();
+    if (typeof shutdown === "function") shutdown({}, {
+      model: undefined,
+      abort() { throw new Error("Unexpected agent abort without a selected model"); },
+    });
     await server.stop(true);
   }
 });

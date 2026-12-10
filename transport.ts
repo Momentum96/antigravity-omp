@@ -5,7 +5,10 @@ import * as https from "node:https";
 import * as net from "node:net";
 import { Readable, pipeline } from "node:stream";
 import type * as tls from "node:tls";
-import { createGunzip } from "node:zlib";
+import { promisify } from "node:util";
+import { createGunzip, gzip as gzipCallback } from "node:zlib";
+
+const gzip = promisify(gzipCallback);
 
 async function pem(
   value: Bun.TLSOptions["ca"],
@@ -29,7 +32,9 @@ const secureAgents = new Map<
   Map<tls.ConnectionOptions["checkServerIdentity"], https.Agent>
 >();
 const pendingTunnels = new Set<AbortController>();
+const gzipUnsupportedHosts = new Set<string>();
 let plainAgent: http.Agent | undefined;
+let transportLifetime = new AbortController();
 
 function connectionDeadlines(socket: net.Socket, secure: boolean): void {
   let timer: NodeJS.Timeout | undefined;
@@ -68,9 +73,9 @@ function retainAgent<T extends http.Agent>(agent: T): T {
     clearTimeout(idleSockets.get(socket));
     idleSockets.delete(socket);
   };
-  const create = agent.createConnection;
+  const create = agent.createConnection.bind(agent);
   agent.createConnection = function (options, callback) {
-    const socket = create.call(this, options, callback);
+    const socket = create(options, callback);
     if (socket instanceof net.Socket) connectionDeadlines(socket, this instanceof https.Agent);
     return socket;
   };
@@ -105,17 +110,32 @@ function retainAgent<T extends http.Agent>(agent: T): T {
       socket.once("close", () => clearIdle(socket));
     }
   });
-  const reuse = agent.reuseSocket;
+  const reuse = agent.reuseSocket.bind(agent);
   agent.reuseSocket = function (socket, request) {
     clearIdle(socket as net.Socket);
-    reuse.call(this, socket, request);
+    reuse(socket, request);
   };
   agents.set(agent, idleSockets);
   return agent;
 }
 
-/** Releases pooled connections and pending proxy handshakes at final extension shutdown. */
+/** CCPA operations can follow a configured endpoint base path. */
+export function ccpaOperation(url: URL): string | undefined {
+  const offset = url.pathname.lastIndexOf("/v1internal");
+  if (offset === -1) return undefined;
+  const path = url.pathname.slice(offset);
+  return /^\/v1internal(?:[:/]|$)/.test(path) ? path : undefined;
+}
+
+/** Capture the lifetime for a generation spanning multiple HTTP attempts. */
+export function getAntigravityTransportSignal(): AbortSignal {
+  return transportLifetime.signal;
+}
+
+/** Cancels pending work and releases pooled connections at final extension shutdown. */
 export function closeAntigravityTransport(): void {
+  transportLifetime.abort();
+  transportLifetime = new AbortController();
   for (const controller of pendingTunnels) controller.abort();
   for (const [agent, idleSockets] of agents) {
     for (const timer of idleSockets.values()) clearTimeout(timer);
@@ -124,6 +144,7 @@ export function closeAntigravityTransport(): void {
   }
   agents.clear();
   secureAgents.clear();
+  gzipUnsupportedHosts.clear();
   plainAgent = undefined;
 }
 
@@ -188,7 +209,7 @@ async function requestOnce(
   url: URL,
   options: BunFetchRequestInit,
   method: string,
-  requestBody: string | undefined,
+  requestBody: string | Buffer | undefined,
   headers: Headers,
   tlsOptions: tls.ConnectionOptions,
 ): Promise<Response> {
@@ -221,7 +242,7 @@ async function requestOnce(
   // The agent stream uses an unknown-length Go reader. Ordinary CCPA and
   // OAuth requests have a known length; GET requests carry no body.
   if (method === "GET") headers.delete("content-length");
-  else if (url.pathname === "/v1internal:streamGenerateContent") {
+  else if (ccpaOperation(url) === "/v1internal:streamGenerateContent" && !Buffer.isBuffer(requestBody)) {
     headers.delete("content-length");
     headers.set("transfer-encoding", "chunked");
   } else {
@@ -367,7 +388,12 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
   if (input instanceof Request)
     throw new TypeError("Antigravity transport requires a string or URL.");
   let url = new URL(input);
-  const options: BunFetchRequestInit = init ?? {};
+  const options: BunFetchRequestInit = {
+    ...init,
+    signal: init?.signal
+      ? AbortSignal.any([init.signal, transportLifetime.signal])
+      : transportLifetime.signal,
+  };
   let method = options.method ?? "GET";
   if (
     (method !== "POST" || typeof options.body !== "string") &&
@@ -375,7 +401,8 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
   ) {
     throw new TypeError("Antigravity transport requires a string POST body or a bodyless GET.");
   }
-  let requestBody = typeof options.body === "string" ? options.body : undefined;
+  let requestBody: string | Buffer | undefined =
+    typeof options.body === "string" ? options.body : undefined;
   const headers = new Headers(options.headers);
   const explicitReferer = headers.get("referer");
   for (const name of [
@@ -389,6 +416,30 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
       .replace(/\)$/, "; auth_method=consumer)"));
   } else if (!userAgent) headers.set("user-agent", "Go-http-client/1.1");
   options.signal?.throwIfAborted();
+  const uncompressedBody = requestBody;
+  let compressed = false;
+  const gzipMinBytes = process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+  const minimum = gzipMinBytes && /^\+?\d+$/.test(gzipMinBytes) ? Number(gzipMinBytes) : 0;
+  if (
+    method === "POST" &&
+    ccpaOperation(url) === "/v1internal:streamGenerateContent" &&
+    uncompressedBody !== undefined &&
+    !headers.has("content-encoding") &&
+    !gzipUnsupportedHosts.has(url.host) &&
+    minimum > 0
+  ) {
+    const size = Buffer.byteLength(uncompressedBody);
+    if (size >= minimum && size <= 128 * 1024 * 1024) {
+      const encoded = await gzip(uncompressedBody);
+      options.signal?.throwIfAborted();
+      if (encoded.length <= size - Math.max(1, Math.floor(size / 16))) {
+        requestBody = encoded;
+        compressed = true;
+        headers.set("content-encoding", "gzip");
+        headers.set("content-length", String(encoded.length));
+      }
+    }
+  }
   const tlsOptions: tls.ConnectionOptions = {
     ALPNProtocols: ["http/1.1"],
     ...(options.tls?.rejectUnauthorized !== undefined
@@ -406,10 +457,19 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
   if (key !== undefined) tlsOptions.key = key;
   if (options.tls?.passphrase !== undefined) tlsOptions.passphrase = options.tls.passphrase;
   for (let redirects = 0; ; redirects++) {
-    const response = await requestOnce(url, options, method, requestBody, new Headers(headers), tlsOptions);
+    let response = await requestOnce(url, options, method, requestBody, new Headers(headers), tlsOptions);
+    if (compressed && response.status === 415) {
+      await response.body?.cancel();
+      gzipUnsupportedHosts.add(url.host);
+      compressed = false;
+      requestBody = uncompressedBody;
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      response = await requestOnce(url, options, method, requestBody, new Headers(headers), tlsOptions);
+    }
     const location = response.headers.get("location");
     const unknownLengthReplay = method === "POST" &&
-      url.pathname === "/v1internal:streamGenerateContent" && [307, 308].includes(response.status);
+      ccpaOperation(url) === "/v1internal:streamGenerateContent" && [307, 308].includes(response.status);
     // Native io.NopCloser hides bytes.Reader from Go's GetBody detection.
     // A redirect must not silently issue another potentially charged generation.
     if (![301, 302, 303, 307, 308].includes(response.status) || !location ||
@@ -449,6 +509,8 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
     if ([301, 302, 303].includes(response.status) && method === "POST") {
       method = "GET";
       requestBody = undefined;
+      if (compressed) headers.delete("content-encoding");
+      compressed = false;
       headers.delete("content-length");
     }
     // Bound redirect-body draining as Go does, retaining small responses for

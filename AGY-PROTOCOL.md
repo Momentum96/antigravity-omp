@@ -6,21 +6,25 @@ The package registers only the Antigravity extension (`index.ts`):
 
 - `stream.ts` — the `antigravity-cli` request body: system prompt, contents, thinking config, tool declarations, tool-name and tool-argument conversion.
 - `tool-contracts.ts` — bidirectional OMP ↔ AGY tool contracts for `read`, `grep`, `glob`, `write` (`read_file`, `grep_search`, `find_by_name`, `write_file`).
-- `wire.ts` — native schema and protobuf enum encoding; `protocol.ts` — request/cascade labels; `transport.ts` — HTTP transport; `native-models.ts` — account roster; `oauth-engine.js` — OAuth adapter.
+- `wire.ts` — native schema and protobuf enum encoding; `protocol.ts` — request/cascade labels; `transport.ts` — HTTP transport; `native-models.ts` — account roster; `auth.ts` — consumer login/provisioning.
 
 Verification uses loopback receivers and local fixtures only.
 
 ## Reference versions
 
-The installed reference is agy 1.5.12 (`~/.local/bin/agy`, 226,575,952 bytes, SHA-256 `ef265356c3e5d3c6c241509cf71187bae086ac935ef5c5c037dadf62d5876835`, installed 2026-11-19 by the official updater), compared against the retained 1.5.9 binary.
+The installed reference is agy 1.5.27 (`~/.local/bin/agy`, 265,953,392 bytes, SHA-256 `55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3`), compared with the official 1.5.13 macOS arm64 release. Craft Anything 0.7.0 supplied focused Go function-table and disassembly evidence on 2026-12-10.
 
-The extension intentionally keeps the audited 1.5.9 identity (`index.ts`):
+The extension uses the 1.5.27 default CLI consumer identity (`auth.ts`):
 
 ```http
-User-Agent: antigravity/cli/1.5.9 (aidev_client; os_type=darwin; arrm64; cl=1021519450; auth_method=consumer)
+User-Agent: antigravity/cli/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183; auth_method=consumer)
 ```
 
-### 1.5.9 → 1.5.12 differences
+The build CL is traced from the native formatter's fallback Go string slot at `0x10faa0560` to ten bytes at `0x1051827e8`: `1039158183`. `main.main` sets the normal variant to `cli`; the new intermediate format branch applies to `hub`, not this CLI path. The formatter retains `aidev_client`, `os_type=%s`, `arch=%s`, and `auth_method=%s`. Optional name overrides, request-purpose fields, hub feature flags, and enterprise authentication are outside this default consumer identity.
+
+Craft evidence: `ev_e93e88e0795aa93b2472ae399dd1c2ec4100d1a89af6456656a45b21982d9e6b` records the build string slot; `ev_82027a713485f67d6f37d0550a3535373a231212ff85f064e6419ace2cf509f0` and `ev_420863c176cd4b0d75e4ee67c102d3601ab8a9c47d3a0e4297f82a4cf388869f` establish its exact bytes; `ev_0578b9ea4fa4489ef33d4a5bd70203ec8d3e60f05c4ea46b4918e5aaef79a3d1` and `ev_f9734dcff736459fabcaebbfe3e92016ee65c10e1c8b40e2e2f0b8a7259dd93a` establish formatter and startup assignments. This is a static derivation, not a live backend capture. The extension's full header is asserted at local HTTP and HTTPS receivers.
+
+### Historical 1.5.9 to 1.5.12 differences
 
 | Area | Result |
 | --- | --- |
@@ -29,43 +33,71 @@ User-Agent: antigravity/cli/1.5.9 (aidev_client; os_type=darwin; arrm64; cl=1021
 | HTTP contract | Unchanged in the compared functions: `POST /v1internal:streamGenerateContent?alt=sse`, HTTP/1.1-only transport, header construction, chunked generation bodies. |
 | Tool contract | `functionDeclarations`, `toolConfig` and tool call/result conversion unchanged across 54 built-in tool functions. Only tool *execution* policy changed (sandbox settings/credential file read restrictions, CRLF line-ending preservation on append). |
 
-The shared stream API accepts per-call `streamIdleTimeoutMs` and `maxRetryDelayMs`; the recovery fixtures pin the 1.5.12 values (10 min, 4 min).
+The stream watchdog defaults to five minutes, matching agy 1.5.26's restored deadline. It guards raw response-body reads before SSE decoding, so metadata and keepalive bytes count as activity rather than requiring a text/tool delta (`ev_4d0360eb668550ddc8077b78625982aeba0ecc159653dacd1012217c20c4ac39`). The extension preserves the host's environment and per-call `streamIdleTimeoutMs` overrides, including `0`. It sets a four-minute retry-delay cap unless the caller supplies `maxRetryDelayMs`, including `0`.
+
+### Direct CCPA compatibility
+
+This extension sends CCPA requests, not ACP sessions. ACP additions such as `session/fork`, `autoReview`, HTTP MCP registration, and lazy MCP tool loading do not change this interface.
+
+The agy 1.5.27 binary separates CCPA request conversion, HTTP/SSE transport, and continuation into codec, transport, and common continuation packages. The compiled outer request and response getter lists match 1.5.13. That observation does not establish byte-for-byte parity of nested schemas or payloads.
+
+The host's user-content contract accepts text and images, not ACP audio, video, or PDF blocks. The extension sends HTTP/SSE directly and reuses the current SDK's exported Google response, continuation, retry and error helpers. It does not dispatch to the removed `google-gemini-cli` provider. Local receivers verify this request/response path; they do not establish live Google acceptance.
+
+The dependency declarations follow `latest`; `bun.lock` records the installation tested here (OMP packages 19.4.11). SDK 19.3 removed the old Antigravity provider, OAuth policy and discovery catalog, so this extension now owns those integrations while retaining the `google-antigravity` account identity.
 
 ## HTTP transport
 
-Observed `agy models` and generation requests target `https://daily-cloudcode-pa.googleapis.com`. The Cloud Code transport is **HTTP/1-only**: `newCloudCodeTransport` sets `Transport.Protocols` to HTTP/1, clears `TLSNextProto`, and removes `h2` from TLS ALPN. It reuses transports, raises `MaxIdleConnsPerHost` to 100, and leaves the response-header timeout at zero. Inherited defaults: 100 global idle connections, 90-second idle timeout, 30-second TCP dial timeout/keepalive interval, 10-second TLS handshake timeout. TLS config has no client session cache and no cipher/curve overrides.
+The CLI consumer defaults to `https://daily-cloudcode-pa.googleapis.com` and honors a nonempty `CLOUD_CODE_URL`; the extension uses that choice consistently for provisioning, discovery and default generation. Native startup passes the configured URL through `NewCLIAuthProvider` to the CCPA transport's endpoint callback. The generic transport's production fallback is not the configured CLI default or permission to retry another host. The extension does not retry an implicit sandbox endpoint.
+
+The configured base is normalized once to remove trailing slashes. A base path is preserved, and dispatch, framing, compression and redirect replay use the same CCPA operation classifier. An account roster cannot replace a caller-selected generation endpoint.
+
+The audited Cloud Code transport is **HTTP/1-only**: `newCloudCodeTransport` sets `Transport.Protocols` to HTTP/1, clears `TLSNextProto`, and removes `h2` from TLS ALPN. It reuses transports, raises `MaxIdleConnsPerHost` to 100, and leaves the response-header timeout at zero. Inherited defaults: 100 global idle connections, 90-second idle timeout, 30-second TCP dial timeout/keepalive interval, 10-second TLS handshake timeout. TLS config has no client session cache and no cipher/curve overrides.
 
 ```http
-User-Agent: antigravity/cli/<version> (aidev_client; os_type=darwin; arrm64; cl=<client-cl>; auth_method=consumer)
+User-Agent: antigravity/cli/<version> (aidev_client; os_type=darwin; arch=arm64; cl=<client-cl>; auth_method=consumer)
 Authorization: Bearer <access-token>
 Content-Type: application/json
 Accept-Encoding: gzip
 ```
 
-The generation body is a `bytes.Reader` wrapped in `io.NopCloser`, which prevents the known-length/GetBody special case: native generation is chunked over HTTP/1, and nonempty generation bodies are not replayed on 307/308 redirects. Ordinary JSON control-plane and form OAuth requests have known byte lengths. `setHeaders` sets the User-Agent and JSON Content-Type for POST; OAuth supplies Authorization. Request context can additionally supply `X-Goog-Request-Reason` and a matching UA `purpose`; the CLI auth provider can supply `X-Goog-User-Project`. No explicit Accept, X-Goog-Api-Client, X-Client-Data, or hardware-fingerprint header was found in the analyzed consumer header-construction path.
+The uncompressed generation body uses a `bytes.Reader` wrapped in `io.NopCloser`, which prevents the known-length/GetBody special case. This extension keeps uncompressed generation chunked over HTTP/1 and does not replay nonempty generation bodies on 307/308 redirects. Ordinary JSON control-plane and form OAuth requests have known byte lengths. `setHeaders` supplies User-Agent and adds JSON Content-Type only for POST; OAuth supplies Authorization. Bodyless operation-polling GETs have neither body nor Content-Type. Request context can additionally supply `X-Goog-Request-Reason`, `X-Aicode-Account-Track`, or an auth-gated `X-Goog-User-Project`. Empty values are omitted. No explicit Accept, X-Goog-Api-Client, X-Client-Data, or hardware-fingerprint header was found in the bounded consumer header-construction comparison.
 
-Control-plane calls observed: `POST /v1internal:loadCodeAssist` with `{"metadata":{"ideType":"ANTIGRAVITY"}}`, and `fetchAvailableModels`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `listExperiments` with `{"project":"<discovered-project>"}`. Project IDs come from account discovery.
+Resolved model headers are merged with per-call headers case-insensitively, with per-call values taking precedence. Only the native context-header allowlist survives; configured public API or authorization headers do not replace the consumer credential.
+
+### Request compression
+
+agy 1.5.27 adds conditional `Content-Encoding: gzip` through its inference transport. The extension honors the same `AGY_GZIP_REQUEST_MIN_BYTES` environment variable for its generation endpoint. A positive decimal value enables compression at that body size; unset, invalid, or nonpositive values leave compression disabled. The native client's server-supplied threshold is not available through this extension's host contract, so this extension does not guess a default.
+
+Eligible bodies are at most 128 MiB and must shrink by at least `max(1, floor(originalBytes / 16))` bytes. Compressed requests carry their compressed `Content-Length` instead of chunked framing. An existing `Content-Encoding` is preserved without double compression. HTTP 415 causes one uncompressed retry and disables compression for that host until final transport shutdown. A POST-to-GET redirect clears generated compression state so a subsequent GET 415 cannot replay the generation body. Other failures and 307/308 redirects do not replay the generation. Shutdown cancels in-flight transport work, including pending compression. Control-plane and OAuth requests are not compressed.
+
+Craft evidence: the native override string is `ev_7697f2bb8ccfc92ceada40ba53ec6d39066f66066c81431aa70aaab1c900ac4f`; compression and HTTP 415 handling are `ev_28fdbf947e0382394a7d9cb00450046b8f6f3f9bd03c3cf2f22d460ac8a2aa1d` and `ev_b00f411254dcace923d3dd12af2749af72934bd15ec84074bdfcce2d73b1e196`. These are static observations, not a live capture of 1.5.27 request headers.
+
+The current consumer starts `POST /v1internal:loadCodeAssist` with `{"metadata":{"ideType":"ANTIGRAVITY"}}`. If `paidTier` is absent and a project was returned, it repeats the lookup with `cloudaicompanionProject`. If `currentTier` is absent, it calls `POST /v1internal:onboardUser` with `{"tierId":"free-tier","metadata":{"ideType":"ANTIGRAVITY"}}` and polls `/v1internal/{operation.name}` about once per second. The completed operation's `response.cloudaicompanionProject.id` takes precedence over the initially loaded project. It probes access through `POST /v1internal:fetchAvailableModels` with `{"project":"<project>"}`, not a redundant final load. An explicit model probe without a project sends `{}`. Ordinary consumer model discovery does not synthesize request IDs, entitlement or location fields.
+
+Craft evidence: configured endpoint/callback `ev_5ddbd6d442cb05d1af5d81dd76606b16217e6c0a3ee2a036a69dbd1fe5655129`, `ev_6ddce89f636dc567e966550df35939567a07bc4c226efeac20841bd3011da364`; generation path/query `ev_05ee08b65a87510173aba50dd718f52711180a2d586e48032d2fadda51b372e1`; consumer header construction `ev_13284132812da1e257d9573cdc899c48e495925b1d8effc8914a3bed6d6ff487`; provisioning caller/operation handling `ev_dd441e704fb718302b32bbd474571e038eeae7a5ee01963b2099153a094deba2`, `ev_72ba9d698d6b5a8c5fa40cd457dc8b47e3134776a2478c30ef168d22a6e668c4`, `ev_a5ec6f92a25f50c01fc63060795c4d304dc0c6c1b39261302a90d8cf1c8fc39d`. Runtime account-track overrides were not observed.
 
 The extension's transport mirrors the native contract: proxy, CA, client-certificate and identity-callback isolation per connection pool; TLS session caching disabled; free sockets expire after 90 seconds, capped at 100 idle sockets per transport across its origins without limiting active streams. Direct connections use separate 30-second TCP and 10-second TLS-handshake deadlines; active SSE has no finite response deadline. **Proxy timing limit:** OMP's CONNECT helper exposes only a whole-tunnel promise/timeout, so native per-stage proxy connection deadlines are not reproduced. Cancellation and final extension shutdown abort pending tunnels and close pooled sockets.
 
 **TLS fingerprint limit:** native AGY and the Bun implementation both advertise TLS 1.2/1.3 but differ in ClientHello cipher ordering, extension ordering, supported groups and signature algorithms (native: groups 4588/4587/4589/29/23/24/25, signature extensions 13 and 50; Bun: groups 4588/29/23/24, no extension 50). An HTTP version/header correction does not recreate Google's private Go/BoringCrypto build. Certificate checks remain enabled; no guessed fingerprint, fabricated hardware ID, or weaker TLS policy is added to conceal this difference.
 
+A logical generation retains its originating transport lifetime across discovery, retry waits and continuation legs. On session shutdown, the extension calls the public `context.abort()` only for a selected Antigravity model. OMP's owning agent signal then cancels initial credential resolution and SDK credential retries as well as the adapter, even if a new registration replaces it.
+
 ## OAuth
 
-The consumer client ID and embedded client secret match OMP's existing `google-antigravity` auth policy. The secret is not reproduced here. The authorization-code flow uses:
+The extension configures the audited consumer client ID and installed-application secret itself; the current SDK no longer supplies a `google-antigravity` auth policy. The secret is not reproduced here. The authorization-code flow uses:
 
 - Authorization endpoint: `https://accounts.google.com/o/oauth2/auth`.
 - Redirect: `http://localhost:<ephemeral-port>/auth/callback`.
 - `response_type=code`, `access_type=offline`, `prompt=consent`, random state, and PKCE S256. The token exchange includes `code_verifier`.
 - Scopes, in order: `https://www.googleapis.com/auth/cloud-platform`, `https://www.googleapis.com/auth/userinfo.email`, `https://www.googleapis.com/auth/userinfo.profile`, `https://www.googleapis.com/auth/cclog`, `https://www.googleapis.com/auth/experimentsandconfigs`, `https://www.googleapis.com/auth/aicode`.
 - Token endpoint: `https://oauth2.googleapis.com/token`. The recovered OAuth endpoint has `AuthStyle=1` (credentials in the form body).
-- User identity: `GET https://www.googleapis.com/oauth2/v2/userinfo`, bearer authorization, `User-Agent: Go-http-client/2.0`, `Accept-Encoding: gzip`.
+- User identity: best-effort `GET https://www.googleapis.com/oauth2/v2/userinfo` with bearer authorization. The native reference used `Go-http-client/2.0`; the extension does not claim native transport parity for this non-CCPA lookup.
 
-The extension reuses OMP's authorization-code engine and callback server, including state validation, PKCE, cancellation, credential projection and the project hook. Only the audited URL/callback configuration changes.
+The extension reuses OMP's bundled OAuth callback flow and PKCE generator for the localhost listener, state validation and cancellation. It supplies the consumer authorization URL, token exchange and refresh without importing the unbundled registry engines. Login requires explicit interactive account-risk acknowledgement before supplying an authorization URL and performs consumer project provisioning. It does not execute agy or ACP.
 
-Run `bun install --frozen-lockfile` in the extension checkout before loading it, including when linked from `~/.omp/agent/extensions`. Keep its local `node_modules`: the OAuth engine adapter imports dependency source files from that directory, so OMP's bundled packages alone are insufficient. After restoring dependencies, verify loading with `omp models google-antigravity --no-extensions -e ./index.ts --json`; this lists models without sending a generation request.
+Run `bun install` in the extension checkout before loading it, including when linked from `~/.omp/agent/extensions`. Keep its local `node_modules` for SDK exports that are not bundled with OMP. `omp models google-antigravity --no-extensions -e ./index.ts --json` lists models without a generation request, but signed-in accounts still require online model discovery.
 
-OMP's compiled extension loader supplies bundled aliases for explicit Pi package exports, but not the `registry/engine/*` wildcard exports. `oauth-engine.js` re-exports the two engine helpers through relative dependency source paths so the loader traverses and rewrites their dependencies; its matching `.d.ts` re-exports the dependency's published declarations. This follows the [18.19.0 loader's module collection contract](https://github.com/can1357/oh-my-pi/blob/v18.19.0/packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts).
+The extension imports the published SDK modules directly. The [19.4.11 loader](https://github.com/can1357/oh-my-pi/blob/v19.4.11/packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts) rewrites host-known Pi imports to bundled modules and resolves remaining package dependencies through their exports. There is no separate runtime/type adapter or relative import into SDK source files.
 
 The CLI also contains enterprise/WIF, ADC, remote authentication and API-key paths. This change aligns the existing consumer OAuth provider; those separate authentication products were not implemented or exercised.
 
@@ -102,17 +134,45 @@ The CLI also contains enterprise/WIF, ADC, remote authentication and API-key pat
 
 This illustrates the envelope, not a runnable prompt. Session ID is the signed decimal FNV-1a offset basis from an empty session-source slot. A primary conversation repeats its cascade as root; an explicit parent root is preserved for child conversations. Trajectory IDs, step counters and labels come from OMP's request builder and session context.
 
-`toolConfig` is omitted when no explicit choice was supplied. Static `buildToolConfig` distinguishes that from explicit `auto`, which sends `VALIDATED`. Explicit `required` sends `ANY`, `none` sends `NONE`, and a named function sends `ANY` with `allowedFunctionNames`. These explicit settings remain present even without tool declarations. Sampling parameters, `userPromptId` and opt-in `enabledCreditTypes` are absent.
+The standalone builder sets `requestType: "agent"` before optional payload hooks. Effort selection uses live routed capabilities; its resolved level is serialized as the CCPA enum, including `XHIGH`, rather than the public Gemini API's lowercase spelling.
+
+`toolConfig` is omitted when no explicit choice was supplied. Explicit `auto` sends `VALIDATED` for native Gemini targets, using the account roster's `modelProvider` and `apiProvider`, and `AUTO` otherwise. Numeric values and exact protobuf enum names are recognized. The native `InferAPIProviderFromModelName` exceptions can resolve Anthropic/OpenAI names when a Google-family API provider was supplied; the extension mirrors those exact rules, not a new Gemini-name taxonomy. Opaque names such as hydrogen, neon and carbon retain their metadata-based classification. Explicit `required` sends `ANY`, `none` sends `NONE`, and a named function sends `ANY` with `allowedFunctionNames`. These explicit settings remain present even without tool declarations. Sampling parameters, `userPromptId` and opt-in `enabledCreditTypes` are absent.
 
 The captured Gemini 3.8 Flash Low request has `maxOutputTokens: 65536` and `thinkingConfig: {"includeThoughts":true,"thinkingLevel":"LOW"}`; the model 4.6 has `maxOutputTokens: 64000` and `thinkingConfig: {"includeThoughts":true,"thinkingBudget":1024}`. These values belong to roster/model selection rather than global constants.
 
 ### Request derivation in the extension
 
-`stream.ts` registers a distinct `antigravity-cli` API so it can retain the original options, messages and tool schemas before the inherited CCA builder rewrites them. It delegates streaming/response handling to OMP's Gemini API and replaces the outgoing request body. The Gemini model is rebuilt from its spec when delegating, because custom API models do not have Gemini's resolved compatibility fields.
+`index.ts` registers the stable `antigravity-cli` API, including for cached models in one-shot CLI loading without session events. `stream.ts` builds the native request from original options, messages and tool schemas, sends it through the native HTTP transport and feeds decoded CCPA responses to the SDK's public Google stream helpers.
 
-`native-models.ts` retains the successful `fetchAvailableModels` response by its authorization header. The startup refresh uses `online` mode: the normalized disk cache lacks the raw native fields (`ApiProvider`, `MinThinkingBudget`, `SupportsThoughtCirculation`) even when its TTL is valid. A missing row stops generation instead of guessing an opaque model enum or using another account's metadata.
+The public model catalog unions reasoning support and effort tiers across signed-in accounts. Generation still uses the selected account's own live routes and metadata; public capabilities do not become another account's wire rows.
 
-`nativeWireRequest` converts tool schemas to native Schema: type, description, properties, items, valid required names, string enum positions, default, format, pattern and supported numeric bounds survive; combiners, nullable, title and other unassigned fields are dropped. Length/item bounds truncate to int64 and serialize as decimal strings. For thinking levels `EXTRA_HIGH=5` and `MAX=6`, all populated protobuf enums use numbers; `XHIGH=7` retains names. Arbitrary JSON function arguments, responses and defaults are not enum-rewritten.
+The model-modifier bootstrap references only a genuine discovered row's ID and name, so it does not become a permanent override of discovered limits. Cached models keep the stable API without a rebinding layer. Cached public metadata does not replace the lazy account-specific wire probe.
+
+`native-models.ts` retains the successful `fetchAvailableModels` response by authorization header and normalized endpoint. The startup refresh uses `online` mode: the normalized disk cache lacks the raw native fields (`ApiProvider`, `MinThinkingBudget`, `SupportsThoughtCirculation`) even when its TTL is valid. A lazy generation probe uses the caller's fetch implementation and preserves authentication refusals for the host's refresh/rotation logic. A missing row stops generation instead of guessing an opaque model enum or using another account or endpoint's metadata. Hydrogen tiered aliases route each effort to an advertised member.
+
+The **actual CLI caller always forces typed schemas**, including Gemini 4 and unknown providers. At `0x101fa6740` it constructs the `BuildRequest` config at `sp+0x98`; at `0x101fa67c8–67d4` it unconditionally sets `config+0x88` to true before calling the codec. The codec's generic JSON-default branch is therefore not the CLI contract. `stream.ts` makes one unconditional typed call rather than selecting a format from provider or model names. Craft evidence: `ev_3c3a728c198c108816489fc776beb467215d9c05c730817c9cfa03d2281af6bb`.
+
+The typed conversion emits `parameters` and preserves `title`, explicit `nullable=true`, `propertyOrdering`, `example`, and property-count bounds. Required names are deduplicated after checking the converted properties. Enum strings survive; numbers and booleans become strings, while nulls and containers are omitted. Positive length, item, and property bounds truncate to int64 decimal strings and saturate at the positive int64 limit. JSON-only combiners, references and arbitrary schema keywords are not invented as typed fields.
+
+The low-level codec also supports a JSON path for `parametersJsonSchema`; it is tested separately and is not selected by this CLI adapter. That path preserves JSON types, combiners, references and arbitrary values, deduplicating only schema-position string `required` entries. Both formats preserve legal own property names such as `__proto__` without prototype mutation. The low-level serializer preserves a supplied `responseJsonSchema`, omitting an empty object. The host's `Tool` interface does not expose a response-schema declaration, so ordinary tools do not synthesize one.
+
+For thinking levels `EXTRA_HIGH=5` and `MAX=6`, populated protobuf enums use numbers; `XHIGH=7` retains names. JSON Schema contents and arbitrary JSON function arguments, responses, defaults, and examples are not enum-rewritten.
+
+History replay follows the native message-signature rule: select the first non-thought, non-call part, then the first call, then the first part, without overwriting an existing signature there. Gemini's fallback marker applies only to its first tool call when no call previously had a signature and that first call remains unsigned after message-signature attachment. Disabled thinking emits explicit `includeThoughts: false`; an empty tool list is omitted.
+
+The newer codec supports internal structured tool responses and a custom `ModelInfo.ToolResponseKey`. The current host does not expose the former, and the native CLI roster converter does not populate the latter from the raw roster field. Tool-result `details` remain metadata, not fabricated structured output. Existing `output`/`error` wrappers, call IDs, result grouping, and text/image replay remain in use. ACP lifecycle, unsupported media contracts, native tool executors, and the unused internal `interimResponse` field are not added to this CCPA adapter.
+
+The selected account roster key is the generation model ID. `ModelDetailsToModelInfo` puts it in `ModelName`, leaves `ChatModelName` unset, and stores `VertexModelId` separately; a raw vertex ID is not a wire-model override. The native effective API provider also determines tool-result role: Anthropic Vertex uses `user`, otherwise `model`. Craft evidence: `ev_bfd7cbc26737d5f5ab832bf667834bb0a4756c3772989e6cbd50e65913705e01`, `ev_bb7baa1ac00a6ad2aaab396ceac2a82421c1934219ce7afaa7c4b40ae9b6a9d4`, `ev_24ebafcaaa55c9decdf8d25a541afcb1b73bf4477f4f556bffc6a5f99ad728e6`.
+
+### Response continuation
+
+CCPA SSE wraps the Google response under `response`. On a continuation token, the next segment keeps the envelope and inner request identity, adds `request.continuationToken`, and receives a fresh outer UUIDv4 `requestId`. Transport retries within that segment reuse its UUID. The next logical call keeps the trajectory and records the preceding `response.responseId` as `labels.last_execution_id`. Usage is accumulated across completed segments.
+
+Before each empty-output retry wait, the SDK's `onProviderRetry` observer is notified. After a successful wait, the discarded attempt's usage is reported through `onDiscardedAttempt` rather than overwritten or merged into the replacement output. A cancelled wait retains that usage on the terminal result.
+
+The first-event deadline is floored by the resolved idle budget unless explicitly overridden. Once HTTP error status and headers are known, an unreadable diagnostic body or its internal deadline does not erase authentication recovery; caller and originating-lifecycle cancellation remain cancellation.
+
+Craft evidence: the CCPA opener leaves the ID generator unset, the common continuation constructor installs `uuid.NewString`, and `openNextContinuationLeg` calls it before its retry loop (`ev_4151d4fbf12d4e2c826302aebfb9811c147876c67d36f67eaaf38bc4411d396c`, `ev_b6dd8a457b436f6a0c808a14dec9776a1253d219690162cb1d9ba4c7364f6e1a`, `ev_29f0d0e3dfb6e353d9c33ec49dedab6e8ebd3ff53d74f8830008e49907cdef10`, `ev_789fa670a92475ad1585d00f2c7b88452c318777298e99ab42fd25619b8d5f40`). The clone sets outer `requestId` and nested continuation bytes without replacing other request fields (`ev_052d9a0d227168604709c9dd2f5b02bfd9ffec6e48cf62772f2c9abb325e9760`).
 
 ## Tool names and contracts
 
@@ -138,6 +198,6 @@ No installation UUID, hardware UUID, hostname, or credential value was queried o
 
 ## Verification
 
-`bun test`: 99 passed, 0 failed (2026-11-20). Coverage includes OAuth authorization URL/callback/PKCE contract, native HTTP/1.1 framing, gzip, cancellation, proxy/TLS handling, original-schema conversion without CCA combiner/nullable rewriting, explicit tool modes without tools, account isolation, roster thinking defaults, IDs, signatures, circulation and inline images, tool-name aliasing in both directions, and AGY tool-contract conversion (native declarations, inbound argument decode, history replay encode). `bunx tsc --noEmit` passes.
+Run the affected transport and stream callers with `bun test transport.test.ts stream-recovery.test.ts stream.test.ts extension.test.ts protocol.test.ts oauth.test.ts`, then run `bun run check`. These checks use local fixtures, not a live generation request.
 
-The 1.5.12 stream behavior is pinned in `stream-recovery.test.ts` against loopback receivers with external sends blocked: SSE idle timeout at the 10-minute boundary, 429 recovery when the server requests an immediate retry, no replay when `retry-after` exceeds the 4-minute cap, and EOF without a final SSE event reported as an error after delivering partial text.
+`stream-recovery.test.ts` uses loopback receivers with external sends blocked: the default five-minute SSE idle deadline, explicit ten-minute and disabled deadlines, caller retry-delay caps, immediate 429 recovery, no replay past the default four-minute cap, no retry of terminal HTTP 403 responses, and EOF without a final SSE event reported as an error after delivering partial text.

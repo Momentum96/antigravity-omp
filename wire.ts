@@ -1,8 +1,22 @@
 import { z } from "zod";
 import { ConfigurationError } from "@oh-my-pi/pi-ai/error";
 
-const json = z.json();
-type Json = z.infer<typeof json>;
+type Json = z.infer<ReturnType<typeof z.json>>;
+
+function isJson(value: unknown): value is Json {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    for (const entry of value) if (!isJson(entry)) return false;
+    return true;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return (prototype === null || prototype === Object.prototype) && Object.values(value).every(isJson);
+}
+
+// Validate without Zod's record parser, which removes legal "__proto__" members.
+export const json = z.custom<Json>(isJson);
 
 export const envelope = z.looseObject({
   project: z.string(),
@@ -76,9 +90,40 @@ const schemaTypes: Readonly<Record<string, number>> = {
 };
 
 function enumNumber(table: Readonly<Record<string, number>>, name: string): number {
-  const value = table[name];
+  const value = Object.hasOwn(table, name) ? table[name] : undefined;
   if (value === undefined) throw new ConfigurationError(`Unknown native protobuf enum: ${name}`);
   return value;
+}
+
+function dedupeRequired(schema: Json): Json {
+  if (Array.isArray(schema)) return schema.map(dedupeRequired);
+  if (schema === null || typeof schema !== "object") return schema;
+  const result = { ...schema };
+  if (Array.isArray(schema.required)) {
+    const seen = new Set<string>();
+    result.required = schema.required.filter((value) => {
+      if (typeof value !== "string") return true;
+      if (seen.has(value)) return false;
+      seen.add(value);
+      return true;
+    });
+  }
+  for (const key of ["properties", "$defs", "definitions"]) {
+    const value = schema[key];
+    if (value !== null && typeof value === "object" && !Array.isArray(value))
+      result[key] = Object.fromEntries(
+        Object.entries(value).map(([name, child]) => [name, dedupeRequired(child)]),
+      );
+  }
+  for (const key of ["anyOf", "oneOf", "allOf"]) {
+    const value = schema[key];
+    if (Array.isArray(value)) result[key] = value.map(dedupeRequired);
+  }
+  for (const key of ["items", "additionalProperties"]) {
+    const value = schema[key];
+    if (value !== undefined) result[key] = dedupeRequired(value);
+  }
+  return result;
 }
 
 function nativeSchema(schema: Json, numeric: boolean): Json {
@@ -98,10 +143,11 @@ function nativeSchema(schema: Json, numeric: boolean): Json {
         ? "ARRAY"
         : "";
   if (inferredType) result.type = numeric ? enumNumber(schemaTypes, inferredType) : inferredType;
-  for (const key of ["description", "format", "pattern"]) {
+  for (const key of ["title", "description", "format", "pattern"]) {
     const value = schema[key];
     if (typeof value === "string" && value) result[key] = value;
   }
+  if (schema.nullable === true) result.nullable = true;
   if (hasProperties) {
     const converted = Object.fromEntries(
       Object.entries(properties)
@@ -113,26 +159,58 @@ function nativeSchema(schema: Json, numeric: boolean): Json {
       const required = schema.required.filter(
         (value): value is string => typeof value === "string" && Object.hasOwn(converted, value),
       );
-      if (required.length) result.required = required;
+      if (required.length) result.required = [...new Set(required)];
     }
   }
   if (hasItems) result.items = nativeSchema(items, numeric);
-  if (Array.isArray(schema.enum) && schema.enum.length)
-    result.enum = schema.enum.map((value) => (typeof value === "string" ? value : ""));
+  if (Array.isArray(schema.enum) && schema.enum.length) {
+    const values = schema.enum.flatMap((value): string[] => {
+      if (typeof value === "string" || typeof value === "boolean") return [String(value)];
+      if (typeof value !== "number") return [];
+      const text = Object.is(value, -0) ? "-0" : String(value);
+      const separator = text.indexOf("e");
+      if (separator === -1) return [text];
+      // Match Go FormatFloat('f', -1, 64), without exponent notation.
+      const coefficient = text.slice(0, separator);
+      const digits = coefficient.replace(/[-.]/g, "");
+      const point = 1 + Number(text.slice(separator + 1));
+      const expanded =
+        point <= 0
+          ? `0.${"0".repeat(-point)}${digits}`
+          : point >= digits.length
+            ? digits + "0".repeat(point - digits.length)
+            : `${digits.slice(0, point)}.${digits.slice(point)}`;
+      return [(value < 0 ? "-" : "") + expanded];
+    });
+    if (values.length) result.enum = values;
+  }
   if (Object.hasOwn(schema, "default")) result.default = schema.default ?? null;
+  if (Object.hasOwn(schema, "example")) result.example = schema.example ?? null;
+  if (Array.isArray(schema.propertyOrdering)) {
+    const ordering = schema.propertyOrdering.filter((value) => typeof value === "string");
+    if (ordering.length) result.propertyOrdering = ordering;
+  }
   for (const key of ["minimum", "maximum"]) {
     const value = schema[key];
     if (typeof value === "number" && value !== 0) result[key] = value;
   }
-  for (const key of ["minLength", "maxLength", "minItems", "maxItems"]) {
+  const bounds = ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"];
+  for (const key of bounds) {
     const value = schema[key];
-    if (typeof value === "number" && Math.trunc(value) !== 0)
-      result[key] = BigInt(Math.trunc(value)).toString();
+    if (typeof value !== "number") continue;
+    const truncated = Math.trunc(value);
+    if (truncated <= 0) continue;
+    const bound = BigInt(truncated);
+    const maxInt64 = 0x7fff_ffff_ffff_ffffn;
+    result[key] = (bound > maxInt64 ? maxInt64 : bound).toString();
   }
   return result;
 }
 
-export function nativeWireRequest(payload: z.infer<typeof envelope>): z.infer<typeof envelope> {
+export function nativeWireRequest(
+  payload: z.infer<typeof envelope>,
+  toolSchema: "typed" | "json",
+): z.infer<typeof envelope> {
   const generationConfig = { ...payload.request.generationConfig };
   const thinkingConfig = { ...generationConfig.thinkingConfig };
   const level = thinkingConfig.thinkingLevel;
@@ -156,15 +234,27 @@ export function nativeWireRequest(payload: z.infer<typeof envelope>): z.infer<ty
   const toolConfig = payload.request.toolConfig;
   const mode = toolConfig?.functionCallingConfig.mode;
   const tools = payload.request.tools?.flatMap((tool) =>
-    tool.functionDeclarations.map((declaration) => ({
-      functionDeclarations: [
-        {
+    tool.functionDeclarations.map((declaration) => {
+      const parameters = declaration.parameters;
+      if (parameters !== null &&
+        (typeof parameters !== "object" || Array.isArray(parameters)))
+        throw new ConfigurationError("Native tool parameters must be an object or null");
+      const response = declaration.responseJsonSchema;
+      return {
+        functionDeclarations: [{
           ...(declaration.name ? { name: declaration.name } : {}),
           ...(declaration.description ? { description: declaration.description } : {}),
-          parameters: nativeSchema(declaration.parameters ?? {}, numeric),
-        },
-      ],
-    })),
+          ...(toolSchema === "json"
+            ? parameters === null ? {} : { parametersJsonSchema: dedupeRequired(json.parse(parameters)) }
+            : { parameters: nativeSchema(parameters ?? {}, numeric) }),
+          ...(response === undefined ||
+            (response !== null && typeof response === "object" &&
+              !Array.isArray(response) && !Object.keys(response).length)
+            ? {}
+            : { responseJsonSchema: dedupeRequired(json.parse(response)) }),
+        }],
+      };
+    }),
   );
   const result = {
     ...payload,

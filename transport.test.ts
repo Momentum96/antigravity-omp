@@ -4,11 +4,178 @@ import * as http from "node:http";
 import * as http2 from "node:http2";
 import * as net from "node:net";
 import * as tls from "node:tls";
-import { createGzip } from "node:zlib";
+import { createGzip, gunzipSync } from "node:zlib";
 import { antigravityFetch, closeAntigravityTransport } from "./transport";
 import { cert, endpoint, key, listen, post } from "./transport-fixture";
 
-afterEach(closeAntigravityTransport);
+const originalGzipMinimum = process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+
+afterEach(() => {
+  closeAntigravityTransport();
+  if (originalGzipMinimum === undefined) delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+  else process.env.AGY_GZIP_REQUEST_MIN_BYTES = originalGzipMinimum;
+});
+
+test.each(["", "/ccpa"])("compresses eligible generation bodies with exact length (prefix=%s)", async (prefix) => {
+  process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1024";
+  const body = JSON.stringify({ text: "요청 본문 ".repeat(1_000) });
+  const observed = Promise.withResolvers<{ headers: http.IncomingHttpHeaders; body: Buffer }>();
+  await using target = await endpoint((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      observed.resolve({ headers: request.headers, body: Buffer.concat(chunks) });
+      response.end("ok");
+    });
+  });
+  const response = await antigravityFetch(new URL(`${prefix}/v1internal:streamGenerateContent`, target.url), post({ body }));
+  expect(await response.text()).toBe("ok");
+  const received = await observed.promise;
+  expect(received.headers["content-encoding"]).toBe("gzip");
+  expect(received.headers["content-length"]).toBe(String(received.body.length));
+  expect(received.headers["transfer-encoding"]).toBeUndefined();
+  expect(gunzipSync(received.body).toString()).toBe(body);
+});
+
+test.each([
+  { minimum: undefined, body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
+  { minimum: "0", body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
+  { minimum: "-1", body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
+  { minimum: "invalid", body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
+  { minimum: "4096", body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
+  { minimum: "1", body: "{}", path: "/v1internal:streamGenerateContent" },
+  { minimum: "1", body: "x".repeat(2_048), path: "/v1internal:loadCodeAssist" },
+  { minimum: "1", body: "x".repeat(2_048), path: "/oauth/token" },
+])("leaves ineligible bodies uncompressed: %j", async ({ minimum, body, path }) => {
+  if (minimum === undefined) delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+  else process.env.AGY_GZIP_REQUEST_MIN_BYTES = minimum;
+  const observed = Promise.withResolvers<{ headers: http.IncomingHttpHeaders; body: string }>();
+  await using target = await endpoint((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      observed.resolve({ headers: request.headers, body: Buffer.concat(chunks).toString() });
+      response.end("ok");
+    });
+  });
+  const response = await antigravityFetch(new URL(path, target.url), post({ body }));
+  expect(await response.text()).toBe("ok");
+  const received = await observed.promise;
+  expect(received.headers["content-encoding"]).toBeUndefined();
+  expect(received.body).toBe(body);
+});
+
+test("retries a gzip rejection once uncompressed and remembers it until transport shutdown", async () => {
+  process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
+  const body = "generation ".repeat(1_000);
+  const received: { encoding: string | undefined; body: string }[] = [];
+  await using target = await endpoint((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      const bytes = Buffer.concat(chunks);
+      received.push({
+        encoding: request.headers["content-encoding"],
+        body: (request.headers["content-encoding"] === "gzip" ? gunzipSync(bytes) : bytes).toString(),
+      });
+      response.writeHead(received.length === 1 ? 415 : 200);
+      response.end("ok");
+    });
+  });
+  for (let count = 0; count < 2; count++) {
+    expect(await (await antigravityFetch(target.url, post({ body }))).text()).toBe("ok");
+  }
+  expect(received).toEqual([
+    { encoding: "gzip", body },
+    { encoding: undefined, body },
+    { encoding: undefined, body },
+  ]);
+  closeAntigravityTransport();
+  expect(await (await antigravityFetch(target.url, post({ body }))).text()).toBe("ok");
+  expect(received.at(-1)).toEqual({ encoding: "gzip", body });
+});
+
+test("preserves an explicit content encoding without compressing the body again", async () => {
+  process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
+  const body = "generation ".repeat(1_000);
+  const observed = Promise.withResolvers<{ encoding: string | undefined; body: string }>();
+  await using target = await endpoint((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      observed.resolve({
+        encoding: request.headers["content-encoding"],
+        body: Buffer.concat(chunks).toString(),
+      });
+      response.end("ok");
+    });
+  });
+  expect(await (await antigravityFetch(
+    target.url,
+    post({ body, headers: { "Content-Encoding": "identity" } }),
+  )).text()).toBe("ok");
+  expect(await observed.promise).toEqual({ encoding: "identity", body });
+});
+
+test.each([403, 307, 308].flatMap((status) => ["", "/ccpa"].map((prefix) => ({ status, prefix }))))(
+  "does not replay $prefix generation after HTTP $status", async ({ status, prefix }) => {
+  process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
+  let attempts = 0;
+  await using target = await endpoint((request, response) => {
+    attempts++;
+    request.resume();
+    response.writeHead(status, { Location: "/redirected" });
+    response.end("denied");
+  });
+  const response = await antigravityFetch(
+    new URL(`${prefix}/v1internal:streamGenerateContent`, target.url),
+    post({ body: "generation ".repeat(1_000) }),
+  );
+  expect(response.status).toBe(status);
+  expect(await response.text()).toBe("denied");
+  expect(attempts).toBe(1);
+});
+
+test.each([301, 302, 303])("does not carry generated gzip state into a bodyless HTTP %i redirect", async (status) => {
+  process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
+  const received: { method: string | undefined; encoding: string | undefined; length: string | undefined; size: number }[] = [];
+  await using target = await endpoint((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      received.push({
+        method: request.method,
+        encoding: request.headers["content-encoding"],
+        length: request.headers["content-length"],
+        size: Buffer.concat(chunks).length,
+      });
+      response.writeHead(received.length === 1 ? status : 415, { Location: "/redirected" });
+      response.end("denied");
+    });
+  });
+  const response = await antigravityFetch(target.url, post({ body: "generation ".repeat(1_000) }));
+  expect(response.status).toBe(415);
+  expect(await response.text()).toBe("denied");
+  expect(received).toHaveLength(2);
+  expect(received[0]).toMatchObject({ method: "POST", encoding: "gzip" });
+  expect(received[1]).toEqual({ method: "GET", encoding: undefined, length: undefined, size: 0 });
+});
+
+test("shutdown cancels pending compression without dispatching and permits a fresh transport lifetime", async () => {
+  process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
+  let requests = 0;
+  await using target = await endpoint((request, response) => {
+    requests++;
+    request.resume();
+    response.end("ok");
+  });
+  const pending = antigravityFetch(target.url, post({ body: "generation ".repeat(1_000) }));
+  closeAntigravityTransport();
+  expect(await pending.catch((error: unknown) => error)).toMatchObject({ name: "AbortError" });
+  expect(requests).toBe(0);
+  expect(await (await antigravityFetch(target.url, post())).text()).toBe("ok");
+  expect(requests).toBe(1);
+});
 
 test.each(["record", "Headers"])(
   "omits compatibility headers at the HTTPS boundary with %s headers",
@@ -23,7 +190,7 @@ test.each(["record", "Headers"])(
       "Anthropic-Beta": "must-not-leak",
       "X-Ccpa-Test": "retained",
       "User-Agent":
-        "antigravity/hub/1.5.9 (aidev_client; os_type=darwin; arch=arm64; cl=1021519450)",
+        "antigravity/hub/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183)",
     };
     const response = await antigravityFetch(
       target.url,
@@ -36,7 +203,7 @@ test.each(["record", "Headers"])(
     expect(headers.connection).toBeUndefined();
     expect(headers["x-ccpa-test"]).toBe("retained");
     expect(headers["user-agent"]).toBe(
-      "antigravity/cli/1.5.9 (aidev_client; os_type=darwin; arch=arm64; cl=1021519450; auth_method=consumer)",
+      "antigravity/cli/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183; auth_method=consumer)",
     );
     expect(headers["content-length"]).toBeUndefined();
     expect(headers["transfer-encoding"]).toBe("chunked");
@@ -313,7 +480,8 @@ test("negotiates HTTP/1.1 even when the HTTPS target offers HTTP/2", async () =>
   }
 });
 
-test.each([false, true])("preserves UTF-8 bytes with stream request framing=%s", async (streaming) => {
+test.each([false, true].flatMap((streaming) => ["", "/ccpa"].map((prefix) => ({ streaming, prefix }))))(
+  "preserves UTF-8 bytes with $prefix stream request framing=$streaming", async ({ streaming, prefix }) => {
   const body = "한국어 😀\u0000 finish";
   const observed = Promise.withResolvers<{
     headers: http.IncomingHttpHeaders; rawHeaders: string[]; body: Buffer;
@@ -327,7 +495,7 @@ test.each([false, true])("preserves UTF-8 bytes with stream request framing=%s",
     });
   });
   const url = new URL(target.url);
-  if (!streaming) url.pathname = "/v1internal:loadCodeAssist";
+  url.pathname = `${prefix}/v1internal:${streaming ? "streamGenerateContent" : "loadCodeAssist"}`;
   const response = await antigravityFetch(url, post({ body }));
   expect(await response.text()).toBe("ok");
   const received = await observed.promise;
