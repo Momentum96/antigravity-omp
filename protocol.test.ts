@@ -56,6 +56,7 @@ test.each([
       request: {
         contents,
         sessionId: "-99",
+        cacheControl: { mode: "EXPLICIT", ttl: "300s" },
         generationConfig: {
           temperature: 0.7,
           topP: 0.8,
@@ -78,6 +79,7 @@ test.each([
             functionDeclarations: [
               {
                 name: "run",
+                cacheControl: { ttl: "300s" },
                 parameters: {
                   type: "object",
                   properties: {
@@ -123,6 +125,7 @@ test.each([
       requestId: "agent/cascade-id/123456789/trajectory-id/3",
       request: {
         sessionId: "-3750763034362895579",
+        cacheControl: { mode: typeof wireLevel === "number" ? 2 : "EXPLICIT", ttl: "300s" },
         labels: {
           cascade_id: "cascade-id",
           root_cascade_id: "cascade-id",
@@ -149,6 +152,7 @@ test.each([
         functionDeclarations: [
           {
             name: "run",
+            cacheControl: { ttl: "300s" },
             parameters: {
               type: schemaType,
               properties: {
@@ -471,7 +475,7 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
       if (event.type === "error") throw new Error(event.error.errorMessage);
     }
     expect(headers.get("user-agent")).toBe(
-      "antigravity/cli/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183; auth_method=consumer)",
+      "antigravity/cli/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785; auth_method=consumer)",
     );
     expect(headers.has("accept")).toBe(false);
     expect(headers.has("anthropic-beta")).toBe(false);

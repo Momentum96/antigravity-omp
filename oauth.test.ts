@@ -276,7 +276,7 @@ test("reports Google refresh refusal to the host without exposing the response b
 });
 
 test.each([
-  { currentTier: {}, paidTier: undefined, onboardProject: undefined, pending: false, expectedProject: "initial-project" },
+  { currentTier: { quotaAccessOverride: { label: "Team quota", description: "Shared pool" } }, paidTier: undefined, onboardProject: undefined, pending: false, expectedProject: "initial-project" },
   { currentTier: undefined, paidTier: {}, onboardProject: "onboard-project", pending: true, expectedProject: "onboard-project" },
   { currentTier: undefined, paidTier: {}, onboardProject: undefined, pending: false, expectedProject: "initial-project" },
 ])("matches native consumer provisioning and project selection: %j", async ({
@@ -285,7 +285,9 @@ test.each([
   const { registration } = await loadExtension([]);
   const calls: string[] = [];
   let loads = 0;
+  const progress: string[] = [];
   const credentials = await registration.oauth.login({
+    onProgress: (message) => { progress.push(message); },
     onPrompt: async () => "yes",
     onAuth() {},
     onManualCodeInput: async () => "fake-authorization-code",
@@ -332,6 +334,7 @@ test.each([
     },
   });
   expect(credentials.projectId).toBe(expectedProject);
+  expect(progress.includes("Team quota: Shared pool")).toBe(Boolean(currentTier?.quotaAccessOverride));
   expect(calls).toEqual([
     "/v1internal:loadCodeAssist",
     ...(!paidTier ? ["/v1internal:loadCodeAssist"] : []),

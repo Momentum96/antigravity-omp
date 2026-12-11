@@ -45,6 +45,7 @@ import { notifyProviderResponse } from "@oh-my-pi/pi-ai/utils/provider-response"
 import { getShouldRetryFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { notifyProviderRetry, waitForRetry } from "@oh-my-pi/pi-ai/utils/retry-wait";
 import { rawSseEvent } from "@oh-my-pi/pi-ai/utils/sse-debug";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
   clampThinkingLevelForModel,
   defaultSupportedEffort,
@@ -58,6 +59,7 @@ import { antigravityUserAgent } from "./auth";
 import { toolContracts } from "./tool-contracts";
 import { ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
 import { agyBody } from "./prompts/agy";
+import { StreamingFunctionCalls } from "./streaming-function-calls";
 import { antigravityFetch, getAntigravityTransportSignal } from "./transport";
 import { json, nativeWireRequest, type envelope } from "./wire";
 
@@ -78,6 +80,8 @@ const part = json.transform((value, ctx): Part => {
 const contractByHost = new Map(toolContracts.map((tool) => [tool.hostName, tool]));
 const nativeToolAliases: readonly (readonly [string, string])[] = [
   ["bash", "run_command"],
+  ["eval", "run_workflow"],
+  ["todo", "update_steps"],
   ["edit", "edit_file"],
   ["task", "invoke_subagent"],
   ["web_search", "search_web"],
@@ -141,6 +145,19 @@ function requestState(sessions: SimpleStreamOptions["providerSessionState"]): An
 }
 
 type CcpaChunk = { response?: GenerateContentResponse; error?: GenerateContentResponse["error"] };
+type CcpaUsage = NonNullable<GenerateContentResponse["usageMetadata"]> & {
+  cacheWriteTokensDetails?: { tokenCount?: number }[];
+};
+
+function cacheWriteTokens(usage: CcpaUsage): number {
+  let tokens = 0;
+  for (const row of usage.cacheWriteTokensDetails ?? []) {
+    const count = row.tokenCount ?? 0;
+    if (Number.isSafeInteger(count) && count > 0) tokens += count;
+  }
+  return tokens;
+}
+
 const skipThoughtSignature = Buffer.from("skip_thought_signature_validator").toString("base64");
 
 function signature(value: string | undefined): string | undefined {
@@ -393,6 +410,34 @@ function nativeSystemInstruction(payload: unknown, isAntigravity: boolean): unkn
     : payload;
 }
 
+const nonRetryableQuotaDetail = z.object({
+  "@type": z.literal("type.googleapis.com/google.rpc.ErrorInfo"),
+  reason: z.literal("NON_RETRYABLE_QUOTA_EXCEEDED"),
+});
+const nonRetryableQuotaBody = z.object({
+  error: z.object({
+    status: z.literal("RESOURCE_EXHAUSTED"),
+    details: z.array(z.unknown()).refine((details) =>
+      details.some((detail) => nonRetryableQuotaDetail.safeParse(detail).success),
+    ),
+  }),
+});
+
+function shouldRetryCcpaResponse(response: Response, bodyText: string): boolean {
+  const verdict = getShouldRetryFromHeaders(response.headers);
+  if (verdict !== undefined) return verdict;
+  if (response.status !== 429) return true;
+
+  let body: unknown;
+  try {
+    body = JSON.parse(bodyText);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return true;
+  }
+  return !nonRetryableQuotaBody.safeParse(body).success;
+}
+
 /** Build the native request from the original messages, before provider-specific rewriting. */
 export const streamAntigravity: CustomStreamSimpleFn = (model, context, options) => {
   const lifetime = getAntigravityTransportSignal();
@@ -585,6 +630,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         })),
       );
       const request: z.infer<typeof envelope>["request"] = {
+        ...(options?.cacheRetention === "none" ? { cacheControl: { mode: "OFF" } } : {}),
         labels: {
           cascade_id: agentId,
           ...(lastExecutionId ? { last_execution_id: lastExecutionId } : {}),
@@ -687,7 +733,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
             maxAttempts,
             defaultDelayMs: (attempt) => 1000 * 2 ** attempt,
             maxDelayMs: options?.maxRetryDelayMs ?? 4 * 60_000,
-            shouldRetryResponse: (response) => getShouldRetryFromHeaders(response.headers) !== false,
+            shouldRetryResponse: shouldRetryCcpaResponse,
             onRetry: (retry) => notifyProviderRetry(options, model, retry),
             fetch,
             timeout: false,
@@ -746,8 +792,12 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
 
       let responseId: string | undefined;
       for (let attempt = 0; ; attempt++) {
+        let earlierCacheWrite = 0;
+        let segmentCacheWrite = 0;
         const segments = followGoogleContinuations(await chunks(body, attempt === 0 ? 4 : 1), (chunk) => chunk.response,
           (continuationToken) => {
+            earlierCacheWrite += segmentCacheWrite;
+            segmentCacheWrite = 0;
             // CCPA places the continuation token inside the generateContent request.
             if (!payload || typeof payload !== "object" || !("request" in payload) ||
               !payload.request || typeof payload.request !== "object")
@@ -757,13 +807,27 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
             }), CONTINUATION_MAX_ATTEMPTS);
           });
         if (attempt === 0) source.push({ type: "start", partial: responseMessage });
+        const functionCalls = new StreamingFunctionCalls();
         await consumeGoogleStream({
           googleStream: (async function* () {
             for await (const chunk of segments) {
               if (chunk.error) yield { error: chunk.error };
               else if (chunk.response) {
                 responseId = chunk.response.responseId || responseId;
+                functionCalls.receive(chunk.response);
                 yield chunk.response;
+                if (chunk.response.usageMetadata) {
+                  // Each leg reports cumulative usage. The SDK sums prompt tokens
+                  // across legs but doesn't split out CCPA's cache writes.
+                  segmentCacheWrite = cacheWriteTokens(chunk.response.usageMetadata);
+                  const usage = responseMessage.usage;
+                  const written = Math.min(earlierCacheWrite + segmentCacheWrite, usage.input);
+                  if (written > 0) {
+                    usage.cacheWrite = written;
+                    usage.input -= written;
+                    calculateCost(model, usage, responseMessage.timestamp);
+                  }
+                }
               }
             }
           })(),
@@ -774,6 +838,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
           options: { signal },
           onFirstToken: () => { firstTokenTime ??= performance.now(); },
         });
+        functionCalls.assertComplete();
         if (responseMessage.stopReason !== "stop" || hasMeaningfulGoogleContent(responseMessage) ||
           options?.acceptEmptyResponse === true) break;
         const thoughtOnly = responseMessage.content.some((block) =>

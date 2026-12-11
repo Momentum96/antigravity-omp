@@ -18,11 +18,11 @@ const CLIENT_SECRET = atob("R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY=");
 const SCOPES = ["cloud-platform", "userinfo.email", "userinfo.profile", "cclog", "experimentsandconfigs", "aicode"]
   .map((scope) => `https://www.googleapis.com/auth/${scope}`).join(" ");
 
-// agy 1.5.27 build string and default native consumer formatter (AGY-PROTOCOL.md).
+// agy 1.5.29 build string and default native consumer formatter (AGY-PROTOCOL.md).
 export function antigravityUserAgent(): string {
   const arch = process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
   const os = process.platform === "win32" ? "windows" : process.platform;
-  return `antigravity/cli/1.5.27 (aidev_client; os_type=${os}; arch=${arch}; cl=1039158183; auth_method=consumer)`;
+  return `antigravity/cli/1.5.29 (aidev_client; os_type=${os}; arch=${arch}; cl=1041714785; auth_method=consumer)`;
 }
 
 export function isAntigravityTokenRequest(url: URL, body: RequestInit["body"]): boolean {
@@ -143,7 +143,13 @@ class ConsumerOAuthFlow extends OAuthCallbackFlow {
 }
 
 const metadata = { ideType: "ANTIGRAVITY" };
-const tier = z.object({ id: z.string().optional() });
+const tier = z.object({
+  id: z.string().optional(),
+  quotaAccessOverride: z.object({
+    label: z.string().optional(),
+    description: z.string().optional(),
+  }).nullish().catch(undefined),
+});
 const accountStatus = z.object({
   cloudaicompanionProject: z.string().optional(),
   currentTier: tier.nullish(),
@@ -199,6 +205,9 @@ async function discoverProject(credentials: OAuthCredentials, callbacks: OAuthCo
   callbacks.onProgress?.("Checking Cloud Code Assist account status...");
   try {
     const initial = await loadStatus();
+    const quota = initial.paidTier?.quotaAccessOverride ?? initial.currentTier?.quotaAccessOverride;
+    const quotaNote = quota && [quota.label, quota.description].filter(Boolean).join(": ");
+    if (quotaNote) callbacks.onProgress?.(quotaNote);
     const ineligible = initial.ineligibleTiers?.find((row) => row.tierId === "free-tier");
     if (ineligible?.reasonMessage && !initial.allowedTiers?.some((row) => row.id === "free-tier")) {
       const validation = ineligible.validationUrl ? `\n${ineligible.validationUrl}` : "";

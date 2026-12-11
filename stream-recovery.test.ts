@@ -49,7 +49,7 @@ async function loopbackStream(
   respond: (attempt: number) => Response,
   options: Pick<SimpleStreamOptions, "signal" | "streamIdleTimeoutMs" | "maxRetryDelayMs" |
     "streamFirstEventTimeoutMs" | "onSseEvent" | "providerSessionState" | "headers" |
-    "providerRetryWait" | "onProviderRetry" | "onDiscardedAttempt" | "acceptEmptyResponse"> = {},
+    "providerRetryWait" | "onProviderRetry" | "onDiscardedAttempt" | "acceptEmptyResponse" | "cacheRetention"> = {},
   modelHeaders?: Record<string, string>,
 ) {
   const { projected } = await loadExtension();
@@ -114,6 +114,13 @@ async function loopbackStream(
   };
 }
 
+test.each([undefined, "none"] as const)("sends only explicit cache opt-outs (%s)", async (cacheRetention) => {
+  await using fixture = await loopbackStream(() => eventStream(frame("OK", true)), cacheRetention ? { cacheRetention } : {});
+  expect((await fixture.stream.result()).stopReason).toBe("stop");
+  const request = envelope.parse(fixture.requests[0]?.body).request;
+  expect(request.cacheControl).toEqual(cacheRetention === "none" ? { mode: "OFF" } : undefined);
+});
+
 test("streams CCPA through the public SDK and preserves segmented generation identity", async () => {
   const providerSessionState = new Map<string, ProviderSessionState>();
   const frames: string[] = [];
@@ -130,6 +137,8 @@ test("streams CCPA through the public SDK and preserves segmented generation ide
       }],
       usageMetadata: {
         promptTokenCount: first ? 3 : 5,
+        cachedContentTokenCount: first ? 0 : 1,
+        cacheWriteTokensDetails: first ? [{ tokenCount: 2 }] : [{ tokenCount: 1 }, { tokenCount: 2 }],
         candidatesTokenCount: 2,
         totalTokenCount: first ? 5 : 7,
       },
@@ -150,7 +159,7 @@ test("streams CCPA through the public SDK and preserves segmented generation ide
     model: "gemini-3.8-flash",
     stopReason: "stop",
     content: [{ type: "text", text: "First second." }],
-    usage: { input: 8, output: 4, totalTokens: 12, contextTokens: 7 },
+    usage: { input: 2, cacheRead: 1, cacheWrite: 5, output: 4, totalTokens: 12, contextTokens: 7 },
   });
   expect(fixture.attempts()).toBe(3);
   expect(frames).toHaveLength(2);
@@ -161,7 +170,7 @@ test("streams CCPA through the public SDK and preserves segmented generation ide
   const arch = process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
   const os = process.platform === "win32" ? "windows" : process.platform;
   expect(headers.get("user-agent")).toBe(
-    `antigravity/cli/1.5.27 (aidev_client; os_type=${os}; arch=${arch}; cl=1039158183; auth_method=consumer)`,
+    `antigravity/cli/1.5.29 (aidev_client; os_type=${os}; arch=${arch}; cl=1041714785; auth_method=consumer)`,
   );
   expect(headers.get("authorization")).toBe(`Bearer ${token}`);
   expect(headers.get("content-type")).toBe("application/json");
@@ -246,6 +255,45 @@ test("recovers a loopback rate limit when the server requests an immediate retry
     content: [{ type: "text", text: "OK" }],
   });
   expect(fixture.attempts()).toBe(2);
+});
+
+test.each([
+  { name: "stops on a body-only non-retryable quota error", attempts: 1 },
+  { name: "retries a structured transient rate limit", reason: "RATE_LIMIT_EXCEEDED", attempts: 2 },
+  {
+    name: "retries when the reason is not in an ErrorInfo detail",
+    detailType: "type.googleapis.com/google.rpc.QuotaFailure",
+    attempts: 2,
+  },
+  { name: "retries HTTP 503 even when the body reports quota exhaustion", status: 503, attempts: 2 },
+  { name: "honors an explicit retry header", shouldRetry: "true", attempts: 2 },
+  { name: "honors an explicit no-retry header", shouldRetry: "false", reason: "RATE_LIMIT_EXCEEDED", attempts: 1 },
+])("$name", async ({
+  status = 429, reason = "NON_RETRYABLE_QUOTA_EXCEEDED",
+  detailType = "type.googleapis.com/google.rpc.ErrorInfo", shouldRetry, attempts,
+}) => {
+  const headers = new Headers({ "retry-after": "0" });
+  if (shouldRetry !== undefined) headers.set("x-should-retry", shouldRetry);
+  await using fixture = await loopbackStream((attempt) => attempt === 1
+    ? Response.json({
+      error: {
+        code: 429,
+        status: "RESOURCE_EXHAUSTED",
+        message: "local quota limit",
+        details: [{ "@type": detailType, reason }],
+      },
+    }, { status, headers })
+    : eventStream(frame("OK", true)),
+  );
+  const result = await fixture.stream.result();
+  expect(fixture.attempts()).toBe(attempts);
+  if (attempts === 1) {
+    expect(result).toMatchObject({ stopReason: "error", errorStatus: status });
+    expect(result.errorMessage).toContain("local quota limit");
+    expect(result.errorMessage).toContain(reason);
+  } else {
+    expect(result).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: "OK" }] });
+  }
 });
 
 test.each(["initial", "continuation"])("shutdown cancels a 429 backoff on the %s leg", async (leg) => {

@@ -294,7 +294,7 @@ test.each(cases)(
       expect(discovery?.headers.get("authorization")).toBe("Bearer local-test-token");
       expect(discovery?.body).toEqual({ project: "test-project" });
       expect(headers.get("user-agent")).toBe(
-        "antigravity/cli/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183; auth_method=consumer)",
+        "antigravity/cli/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785; auth_method=consumer)",
       );
       expect(headers.has("accept")).toBe(false);
       expect(headers.has("anthropic-beta")).toBe(false);

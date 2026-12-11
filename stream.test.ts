@@ -53,9 +53,9 @@ function assistant(content: AssistantMessage["content"]): AssistantMessage {
   };
 }
 
-function sse(parts: Record<string, unknown>[], finishReason = "STOP") {
+function sse(parts: Record<string, unknown>[], finishReason: string | null = "STOP") {
   return `data: ${JSON.stringify({
-    response: { candidates: [{ content: { role: "model", parts }, finishReason }] },
+    response: { candidates: [{ content: { role: "model", parts }, ...(finishReason === null ? {} : { finishReason }) }] },
   })}\n\n`;
 }
 
@@ -834,13 +834,13 @@ test.each([".", " running on Gemini 4 Argon."])("preserves ULW roles, markers an
 
 test("keeps declarations, history, paired results and choice consistent across aliases", async () => {
   const originals = [
-    "read", "bash", "write", "edit", "task", "web_search", "ask", "apply_patch", "inspect", "mcp__server__read",
+    "read", "bash", "eval", "todo", "write", "edit", "task", "web_search", "ask", "apply_patch", "inspect", "mcp__server__read",
   ];
   const native = [
-    "read_file", "run_command", "write_file", "edit_file", "invoke_subagent", "search_web", "ask_question", "apply_patch", "inspect", "mcp__server__read",
+    "read_file", "run_command", "run_workflow", "update_steps", "write_file", "edit_file", "invoke_subagent", "search_web", "ask_question", "apply_patch", "inspect", "mcp__server__read",
   ];
   const historical = [
-    "read", "run_command", "write", "edit_file", "invoke_subagent", "search_web", "ask_question", "apply_patch", "inspect", "mcp__server__read",
+    "read", "run_command", "run_workflow", "update_steps", "write", "edit_file", "invoke_subagent", "search_web", "ask_question", "apply_patch", "inspect", "mcp__server__read",
   ];
   const args = { name: "read", text: "bash read_file", nested: { tool: "write" } };
   const context: Context = {
@@ -912,6 +912,8 @@ test("keeps declarations, history, paired results and choice consistent across a
 test.each([
   { original: "read", native: "read_file" },
   { original: "bash", native: "run_command" },
+  { original: "eval", native: "run_workflow" },
+  { original: "todo", native: "update_steps" },
   { original: "write", native: "write_file" },
   { original: "edit", native: "edit_file" },
   { original: "task", native: "invoke_subagent" },
@@ -919,7 +921,11 @@ test.each([
   { original: "ask", native: "ask_question" },
   { original: "apply_patch", native: "edit_file" },
 ])("restores $native to $original in every partial, toolcall end and final result", async ({ original, native }) => {
-  const others = { path: "read_file", nested: { name: native }, lines: [1, 2] };
+  const others = original === "eval"
+    ? { language: "js", code: 'print("eval run_workflow");', title: "Run code", timeout: 30, reset: false }
+    : original === "todo"
+      ? { op: "done", task: "Keep todo update_steps literal", phase: "Verify" }
+      : { path: "read_file", nested: { name: native }, lines: [1, 2] };
   const nativeArgs =
     original === "read"
       ? { Path: "notes.txt" }
@@ -997,6 +1003,8 @@ test.each([
   { choice: { type: "function" as const, name: "read" }, original: "read", native: "read" },
   { choice: { type: "function" as const, function: { name: "web_search" } }, original: "web_search", native: "search_web" },
   { choice: { type: "tool" as const, name: "ask" }, original: "ask", native: "ask_question" },
+  { choice: { type: "function" as const, name: "eval" }, original: "eval", native: "run_workflow" },
+  { choice: { type: "function" as const, name: "todo" }, original: "todo", native: "update_steps" },
 ])("derives a reversible mapping from an explicit choice alone: $original", async ({ choice, original, native }) => {
   const { body, result } = await capture(
     { messages: [{ role: "user", content: "Inspect", timestamp: 0 }] },
@@ -1059,8 +1067,125 @@ test.each([
   });
 });
 
+test("assembles streaming tool arguments before native route translation", async () => {
+  const call = {
+    type: "toolCall" as const,
+    id: "native/read/streamed",
+    name: "read",
+    arguments: { path: "notes.txt:raw:2-3" },
+    antigravityReadPath: "notes.txt:raw:2-3",
+    thoughtSignature: "Y2FsbA==",
+  };
+  const { events, result } = await capture({
+    messages: [{ role: "user", content: "Read notes", timestamp: 0 }],
+    tools: [{ name: "read", description: "Read", parameters: { type: "object" } }],
+  }, undefined, {}, "gemini-3.8-flash", sse([
+    { text: "Reading" },
+    {
+      thoughtSignature: call.thoughtSignature,
+      functionCall: {
+        id: call.id,
+        name: "read_file",
+        partialArgs: [{ jsonPath: "$.Path", stringValue: "notes", willContinue: true }],
+        willContinue: true,
+      },
+    },
+  ], null) + sse([
+    {
+      functionCall: {
+        id: call.id,
+        name: "read_file",
+        partialArgs: [
+          { jsonPath: "$.Path", stringValue: ".txt" },
+          { jsonPath: "$.StartLine", numberValue: 2 },
+          { jsonPath: "$.EndLine", numberValue: 3 },
+        ],
+        willContinue: false,
+      },
+    },
+    { functionCall: { id: "separate", name: "inspect", args: { value: "unchanged" } } },
+  ]));
+
+  expect(result.stopReason).toBe("toolUse");
+  expect(result.content).toEqual([
+    { type: "text", text: "Reading" },
+    call,
+    { type: "toolCall", id: "separate", name: "inspect", arguments: { value: "unchanged" } },
+  ]);
+  const toolEvents = events.filter((event) => "contentIndex" in event && event.contentIndex === 1);
+  expect(toolEvents.map((event) => event.type)).toEqual(["toolcall_start", "toolcall_delta", "toolcall_end"]);
+  expect(toolEvents[1]).toMatchObject({ delta: JSON.stringify(call.arguments) });
+  expect(toolEvents[2]).toMatchObject({ toolCall: call });
+});
+
+test("assembles anonymous streaming tool arguments with nested paths and empty closing frames", async () => {
+  const { result } = await capture({ messages: [] }, undefined, {}, "gemini-3.8-flash", sse([
+    { functionCall: { name: "inspect", willContinue: true } },
+    { functionCall: { name: "standalone", args: { tag: "ordinary" } } },
+  ], null) + sse([
+    {
+      functionCall: {
+        partialArgs: [
+          { jsonPath: "$.rows[1].missing", nullValue: null },
+          { jsonPath: '$.rows[0]["first-name"]', stringValue: "A", willContinue: true },
+          { jsonPath: "$.rows[0].enabled", boolValue: false },
+          { jsonPath: "$.rows[0].count", numberValue: 0 },
+          { jsonPath: "$.rows[1]['text.with.dots']", stringValue: "" },
+        ],
+        willContinue: true,
+      },
+    },
+  ], null) + sse([
+    { functionCall: { partialArgs: [{ jsonPath: "$.rows[0]['first-name']" }], willContinue: true } },
+  ], null) + sse([{ functionCall: {} }]));
+
+  expect(result.stopReason).toBe("toolUse");
+  expect(result.content).toEqual([
+    { type: "toolCall", id: expect.any(String), name: "standalone", arguments: { tag: "ordinary" } },
+    {
+      type: "toolCall",
+      id: expect.any(String),
+      name: "inspect",
+      arguments: { rows: [{ "first-name": "A", enabled: false, count: 0 }, { missing: null, "text.with.dots": "" }] },
+    },
+  ]);
+});
+
+test("keeps interleaved streaming tool arguments separate by call ID", async () => {
+  const { result } = await capture({ messages: [] }, undefined, {}, "gemini-3.8-flash", sse([
+    { functionCall: { id: "one", name: "inspect", willContinue: true, partialArgs: [{ jsonPath: "$.value", stringValue: "A", willContinue: true }] } },
+    { functionCall: { id: "two", name: "inspect", willContinue: true, partialArgs: [{ jsonPath: "$.value", stringValue: "B", willContinue: true }] } },
+  ], null) + sse([
+    { functionCall: { id: "one", partialArgs: [{ jsonPath: "$.value", stringValue: "1" }] } },
+    { functionCall: { id: "two", partialArgs: [{ jsonPath: "$.value", stringValue: "2" }] } },
+  ]));
+
+  expect(result.stopReason).toBe("toolUse");
+  expect(result.content).toEqual([
+    { type: "toolCall", id: "one", name: "inspect", arguments: { value: "A1" } },
+    { type: "toolCall", id: "two", name: "inspect", arguments: { value: "B2" } },
+  ]);
+});
+
+test.each([
+  { name: "an unsafe object path", partialArgs: [{ jsonPath: "$.constructor.prototype.flag", boolValue: true }] },
+  { name: "an unsafe quoted path", partialArgs: [{ jsonPath: '$["\\u005f_proto__"].flag', boolValue: true }] },
+  { name: "a non-singular JSONPath", partialArgs: [{ jsonPath: "$.rows[*]", numberValue: 1 }] },
+  { name: "a sparse array", partialArgs: [{ jsonPath: "$.rows[4294967294]", numberValue: 1 }] },
+  { name: "an unfinished string", partialArgs: [{ jsonPath: "$.value", stringValue: "a", willContinue: true }] },
+  { name: "an unfinished call", partialArgs: [{ jsonPath: "$.value", numberValue: 1 }], willContinue: true },
+])("rejects streaming tool arguments with $name without emitting a tool call", async ({ partialArgs, willContinue }) => {
+  const { events, result } = await capture({ messages: [] }, undefined, {}, "gemini-3.8-flash", sse([
+    { functionCall: { id: "invalid", name: "inspect", partialArgs, willContinue } },
+  ]));
+
+  expect(result.stopReason).toBe("error");
+  expect(result.content).toEqual([]);
+  expect(events.filter((event) => event.type === "toolcall_end")).toEqual([]);
+});
+
 test("keeps native aliases, custom and MCP tools distinct in both directions", async () => {
-  const originals = ["read", "read_file", "bash", "run_command", "edit", "edit_file", "apply_patch", "inspect", "mcp__server__read"];
+  const originals = ["read", "read_file", "bash", "run_command", "eval", "run_workflow", "todo", "update_steps", "edit", "edit_file", "apply_patch", "inspect", "mcp__server__read"];
   const { body, events, result } = await capture(
     {
       tools: originals.map((name) => ({ name, description: "", parameters: { type: "object" as const } })),
@@ -1118,21 +1243,31 @@ test("does not alias apply_patch when edit appears only in history", async () =>
   expect(result.content).toEqual([{ type: "toolCall", id: "new/patch", name: "apply_patch", arguments: {} }]);
 });
 
-test("restores tool names in error events and error results", async () => {
+test.each([
+  { original: "read", native: "read_file" },
+  { original: "eval", native: "run_workflow" },
+  { original: "todo", native: "update_steps" },
+])("restores $original in error events and error results", async ({ original, native }) => {
+  const args = original === "eval"
+    ? { language: "py", code: 'print("eval run_workflow")' }
+    : original === "todo"
+      ? { op: "init", items: ["Keep todo update_steps literal"] }
+      : { path: "read_file:raw" };
+  const nativeArgs = original === "read" ? { Path: "read_file" } : args;
   const call = {
     type: "toolCall" as const,
     id: "failed/call",
-    name: "read",
-    arguments: { path: "read_file:raw" },
+    name: original,
+    arguments: args,
     thoughtSignature: "Y2FsbA==",
-    antigravityReadPath: "read_file:raw",
+    ...(original === "read" ? { antigravityReadPath: "read_file:raw" } : {}),
   };
   const { events, result } = await capture(
-    { tools: [{ name: "read", description: "", parameters: { type: "object" } }], messages: [{ role: "user", content: "Inspect", timestamp: 0 }] },
+    { tools: [{ name: original, description: "", parameters: { type: "object" } }], messages: [{ role: "user", content: "Inspect", timestamp: 0 }] },
     undefined,
     {},
     "gemini-3.8-flash",
-    sse([{ functionCall: { id: call.id, name: "read_file", args: { Path: "read_file" } }, thoughtSignature: call.thoughtSignature }], "SAFETY"),
+    sse([{ functionCall: { id: call.id, name: native, args: nativeArgs }, thoughtSignature: call.thoughtSignature }], "SAFETY"),
   );
   expect(result.stopReason).toBe("error");
   expect(result.content).toEqual([call]);

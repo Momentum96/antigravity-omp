@@ -12,17 +12,27 @@ Verification uses loopback receivers and local fixtures only.
 
 ## Reference versions
 
-The installed reference is agy 1.5.27 (`~/.local/bin/agy`, 265,953,392 bytes, SHA-256 `55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3`), compared with the official 1.5.13 macOS arm64 release. Craft Anything 0.7.0 supplied focused Go function-table and disassembly evidence on 2026-12-10.
+The current compatibility reference is agy 1.5.29 for macOS arm64 (SHA-256 `73515a20ad4c9902aabf1bb2198099eaf1d9b5d96b700c96d16dbc166a1093a4`). The earlier transport analysis below used 1.5.27 (SHA-256 `55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3`).
 
-The extension uses the 1.5.27 default CLI consumer identity (`auth.ts`):
+### 1.5.29 compatibility
+
+- A 429 with `google.rpc.ErrorInfo.reason = NON_RETRYABLE_QUOTA_EXCEEDED` and status `RESOURCE_EXHAUSTED` stops HTTP retries. An explicit `x-should-retry` header takes precedence.
+- The adapter assembles streamed `functionCall.partialArgs` before handing the call to OMP. Calls with complete `args` keep their existing behavior.
+- The adapter counts `cacheWriteTokensDetails[].tokenCount` as cache writes, not ordinary input. Usage snapshots replace each other within one segment; billed usage adds across continuation segments.
+- `cacheRetention: "none"` sends `request.cacheControl.mode = OFF`. The adapter does not invent a default TTL or mark message parts for caching.
+- Login displays the label and description from the active tier's `quotaAccessOverride` when available. These fields describe quota access; they do not grant it or change project selection.
+
+### Client identification
+
+The extension uses the 1.5.29 default CLI consumer identity (`auth.ts`):
 
 ```http
-User-Agent: antigravity/cli/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183; auth_method=consumer)
+User-Agent: antigravity/cli/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785; auth_method=consumer)
 ```
 
-The build CL is traced from the native formatter's fallback Go string slot at `0x10faa0560` to ten bytes at `0x1051827e8`: `1039158183`. `main.main` sets the normal variant to `cli`; the new intermediate format branch applies to `hub`, not this CLI path. The formatter retains `aidev_client`, `os_type=%s`, `arch=%s`, and `auth_method=%s`. Optional name overrides, request-purpose fields, hub feature flags, and enterprise authentication are outside this default consumer identity.
+The 1.5.29 formatter at `0x1020675f0` reads the fallback CL string slot at `0x1103af600`, pointing to ten bytes at `0x105398a70`: `1041714785`. The version slot at `0x1103be320` supplies `1.5.29` plus a newline; `main.newMetadata` trims it. `main.main` sets the normal variant to `cli` from `0x10477295a`, not the alternate `hub` branch. The formatter retains `aidev_client`, `os_type=%s`, `arch=%s`, and `auth_method=%s`. Optional name overrides, request-purpose fields, hub feature flags, and enterprise authentication are outside this default consumer identity.
 
-Craft evidence: `ev_e93e88e0795aa93b2472ae399dd1c2ec4100d1a89af6456656a45b21982d9e6b` records the build string slot; `ev_82027a713485f67d6f37d0550a3535373a231212ff85f064e6419ace2cf509f0` and `ev_420863c176cd4b0d75e4ee67c102d3601ab8a9c47d3a0e4297f82a4cf388869f` establish its exact bytes; `ev_0578b9ea4fa4489ef33d4a5bd70203ec8d3e60f05c4ea46b4918e5aaef79a3d1` and `ev_f9734dcff736459fabcaebbfe3e92016ee65c10e1c8b40e2e2f0b8a7259dd93a` establish formatter and startup assignments. This is a static derivation, not a live backend capture. The extension's full header is asserted at local HTTP and HTTPS receivers.
+Craft evidence `ev_d61ae418691dd9cf5c7e4fd82fc43b8f74626c7d8fafa2e9150d904689ac6d97` records the 1.5.29 original-file disassembly and string-slot derivation. The built-in reader rejects the 275,538,896-byte original at its 256 MiB limit, so bounded `xcrun llvm-objdump` disassembly and direct Mach-O reads supplied these observations. This is a static derivation, not a live backend capture. The extension's full header is asserted at local HTTP and HTTPS receivers.
 
 ### Historical 1.5.9 to 1.5.12 differences
 
@@ -184,7 +194,7 @@ Craft evidence: the CCPA opener leaves the ID generator unset, the common contin
 
 ## Tool names and contracts
 
-Server-visible tool names are adapted: `read` → `read_file`, `bash` → `run_command`, `write` → `write_file`, `edit` → `edit_file`, `task` → `invoke_subagent`, `web_search` → `search_web`, `ask` → `ask_question`. `apply_patch` → `edit_file` applies only when `edit` is absent. Each request derives a reversible map from declarations, historical assistant calls and any named choice; original names reserve their identity, so an occupied alias conservatively leaves the OMP name unchanged rather than merging tools. Unknown/custom/MCP names stay unchanged. Declarations, historical calls, ID-paired responses and explicit allowed names use this map; all streamed partials, completed calls and final/error messages restore OMP names.
+Server-visible tool names are adapted: `read` → `read_file`, `bash` → `run_command`, `eval` → `run_workflow`, `todo` → `update_steps`, `write` → `write_file`, `edit` → `edit_file`, `task` → `invoke_subagent`, `web_search` → `search_web`, `ask` → `ask_question`. The `eval` and `todo` aliases change only names, not their input schemas, code, plan operations, or execution behavior. `apply_patch` → `edit_file` applies only when `edit` is absent. Each request derives a reversible map from declarations, historical assistant calls and any named choice; original names reserve their identity, so an occupied alias conservatively leaves the OMP name unchanged rather than merging tools. Unknown/custom/MCP names stay unchanged. Declarations, historical calls, ID-paired responses and explicit allowed names use this map; all streamed partials, completed calls and final/error messages restore OMP names.
 
 Contracted tools (`read`, `grep`, `glob`, `write`) keep their OMP declarations for host features such as `xd://` and regex searches. They additionally declare `read_file`, `grep_search`, `find_by_name`, or `write_file` when the native name is unoccupied and the route can supply the host's required arguments. Device-only or description-pruned `write` stays on the OMP route. Native declarations preserve the host's `i` field when present. Calls that fail native validation become OMP argument errors without reaching execution; local native searches use a checked canonical target. Replay uses the native name only when its arguments still meet the native contract, and only known native reads are re-encoded as `read_file`. Otherwise the OMP name and arguments remain paired with the response. All other tools keep names-only compatibility.
 

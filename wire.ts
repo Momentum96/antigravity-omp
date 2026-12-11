@@ -27,6 +27,7 @@ export const envelope = z.looseObject({
   request: z.looseObject({
     labels: z.record(z.string(), z.string()),
     sessionId: z.string(),
+    cacheControl: z.looseObject({ mode: z.union([z.string(), z.number()]).optional() }).optional(),
     generationConfig: z
       .looseObject({
         thinkingConfig: z
@@ -71,6 +72,7 @@ const toolModes: Readonly<Record<string, number>> = {
   VALIDATED: 5,
   TEST: 6,
 };
+const cacheModes = { MODE_UNSPECIFIED: 0, AUTO: 1, EXPLICIT: 2, OFF: 3 };
 const modalities: Readonly<Record<string, number>> = {
   MODALITY_UNSPECIFIED: 0,
   TEXT: 1,
@@ -233,6 +235,7 @@ export function nativeWireRequest(
   delete generationConfig.presencePenalty;
   const toolConfig = payload.request.toolConfig;
   const mode = toolConfig?.functionCallingConfig.mode;
+  const cache = payload.request.cacheControl;
   const tools = payload.request.tools?.flatMap((tool) =>
     tool.functionDeclarations.map((declaration) => {
       const parameters = declaration.parameters;
@@ -244,6 +247,7 @@ export function nativeWireRequest(
         functionDeclarations: [{
           ...(declaration.name ? { name: declaration.name } : {}),
           ...(declaration.description ? { description: declaration.description } : {}),
+          ...(declaration.cacheControl === undefined ? {} : { cacheControl: declaration.cacheControl }),
           ...(toolSchema === "json"
             ? parameters === null ? {} : { parametersJsonSchema: dedupeRequired(json.parse(parameters)) }
             : { parameters: nativeSchema(parameters ?? {}, numeric) }),
@@ -260,6 +264,9 @@ export function nativeWireRequest(
     ...payload,
     request: {
       ...payload.request,
+      ...(numeric && typeof cache?.mode === "string"
+        ? { cacheControl: { ...cache, mode: enumNumber(cacheModes, cache.mode) } }
+        : {}),
       generationConfig,
       ...(tools === undefined ? {} : { tools }),
       ...(toolConfig === undefined

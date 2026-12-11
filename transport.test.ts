@@ -190,7 +190,7 @@ test.each(["record", "Headers"])(
       "Anthropic-Beta": "must-not-leak",
       "X-Ccpa-Test": "retained",
       "User-Agent":
-        "antigravity/hub/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183)",
+        "antigravity/hub/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785)",
     };
     const response = await antigravityFetch(
       target.url,
@@ -203,7 +203,7 @@ test.each(["record", "Headers"])(
     expect(headers.connection).toBeUndefined();
     expect(headers["x-ccpa-test"]).toBe("retained");
     expect(headers["user-agent"]).toBe(
-      "antigravity/cli/1.5.27 (aidev_client; os_type=darwin; arch=arm64; cl=1039158183; auth_method=consumer)",
+      "antigravity/cli/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785; auth_method=consumer)",
     );
     expect(headers["content-length"]).toBeUndefined();
     expect(headers["transfer-encoding"]).toBe("chunked");
