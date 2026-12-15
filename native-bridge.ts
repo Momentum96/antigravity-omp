@@ -1,54 +1,149 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { buildNativeHttpBinary } from "./build-native-http";
+import { buildNativeHttpBinary, cancelNativeHttpBuilds } from "./build-native-http";
 
 let bridgeChild: ChildProcess | undefined;
 let bridgePortPromise: Promise<number | undefined> | undefined;
 let spawnedBinary: string | undefined;
+let bridgeGeneration = 0;
+let bridgeRequestSequence = 0;
+let appliedRequestSequence = 0;
+const shutdownWaiters = new Set<() => void>();
 
-function resolveBinary(): string | undefined {
+async function resolveBinary(): Promise<string | undefined> {
   const override = process.env.PI_AGY_NATIVE_BRIDGE?.trim();
   if (override) return existsSync(override) ? override : undefined;
   return buildNativeHttpBinary();
 }
 
-/** Return the loopback port of the Go request sidecar, starting or refreshing it on demand. */
-export function ensureNativeBridgePort(): Promise<number | undefined> {
-  const binary = resolveBinary();
-  if (!binary) {
-    shutdownNativeBridge();
-    return Promise.resolve(undefined);
-  }
-  if (bridgePortPromise && spawnedBinary === binary) return bridgePortPromise;
-  if (bridgeChild || bridgePortPromise) shutdownNativeBridge();
+function resolveBinaryWithShutdown(): Promise<string | undefined> {
+  const pending = resolveBinary();
+  const { promise, resolve, reject } = Promise.withResolvers<string | undefined>();
+  let settled = false;
+  const onShutdown = (): void => {
+    if (settled) return;
+    settled = true;
+    shutdownWaiters.delete(onShutdown);
+    resolve(undefined);
+  };
+  shutdownWaiters.add(onShutdown);
+  pending.then(
+    (binary) => {
+      if (settled) return;
+      settled = true;
+      shutdownWaiters.delete(onShutdown);
+      resolve(binary);
+    },
+    (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      shutdownWaiters.delete(onShutdown);
+      reject(error);
+    },
+  );
+  return promise;
+}
 
+function clearBridgeState(child: ChildProcess): void {
+  if (bridgeChild !== child) return;
+  bridgeChild = undefined;
+  bridgePortPromise = undefined;
+  spawnedBinary = undefined;
+}
+
+function isChildAlive(child: ChildProcess | undefined): child is ChildProcess {
+  return child !== undefined && child.exitCode == null && child.signalCode == null;
+}
+
+function stopBridgeChild(child: ChildProcess): void {
+  clearBridgeState(child);
+  try {
+    child.kill();
+  } catch {
+    // The process is already gone.
+  }
+}
+
+function stopCurrentBridge(): void {
+  const child = bridgeChild;
+  if (child) {
+    stopBridgeChild(child);
+    return;
+  }
+  bridgePortPromise = undefined;
+  spawnedBinary = undefined;
+}
+
+function spawnBridge(binary: string): ChildProcess | undefined {
+  try {
+    return spawn(binary, [], {
+      stdio: ["pipe", "pipe", "ignore"],
+      env: process.env,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/** Return the loopback port of the Go request sidecar, starting or refreshing it on demand. */
+export async function ensureNativeBridgePort(): Promise<number | undefined> {
+  const generation = bridgeGeneration;
+  const requestSequence = ++bridgeRequestSequence;
+  const binary = await resolveBinaryWithShutdown();
+  if (generation !== bridgeGeneration) return undefined;
+  if (!binary) {
+    // A superseded resolution must not tear down state installed by a newer caller.
+    if (requestSequence >= appliedRequestSequence) {
+      appliedRequestSequence = requestSequence;
+      stopCurrentBridge();
+    }
+    return undefined;
+  }
+  const activePromise = bridgePortPromise;
+  if (activePromise && spawnedBinary === binary && isChildAlive(bridgeChild)) {
+    return activePromise;
+  }
+  if (requestSequence < appliedRequestSequence) {
+    // A newer request already selected its bridge; share it instead of clobbering it.
+    if (activePromise && isChildAlive(bridgeChild)) return activePromise;
+    return undefined;
+  }
+  appliedRequestSequence = requestSequence;
+  stopCurrentBridge();
+
+  const child = spawnBridge(binary);
+  if (!child) return undefined;
   const { promise, resolve } = Promise.withResolvers<number | undefined>();
   bridgePortPromise = promise;
   spawnedBinary = binary;
-  const child = spawn(binary, [], {
-    stdio: ["pipe", "pipe", "ignore"],
-    env: process.env,
-  });
   bridgeChild = child;
   let buffer = "";
   let settled = false;
-  const cleanup = (): void => {
-    clearTimeout(timer);
-    child.off("error", onError);
-    child.off("exit", onExit);
-  };
   const finish = (port: number | undefined): void => {
     if (settled) return;
     settled = true;
-    cleanup();
-    if (port === undefined) child.kill();
-    resolve(port);
+    clearTimeout(timer);
+    child.stdout?.removeListener("data", onData);
+    const activePort = port !== undefined && bridgeChild === child ? port : undefined;
+    if (activePort === undefined) {
+      clearBridgeState(child);
+      try {
+        child.kill();
+      } catch {
+        // The process is already gone.
+      }
+      resolve(undefined);
+      return;
+    }
+    const stdout = child.stdout as unknown as { unref?: () => void } | null;
+    const stdin = child.stdin as unknown as { unref?: () => void } | null;
+    stdout?.unref?.();
+    stdin?.unref?.();
+    child.unref();
+    resolve(activePort);
   };
-  const timer = setTimeout(() => {
-    finish(undefined);
-  }, 5000);
-  timer.unref();
   const onData = (chunk: Buffer): void => {
+    if (settled) return;
     buffer += chunk.toString("utf8");
     const newline = buffer.indexOf("\n");
     if (newline === -1) return;
@@ -58,39 +153,57 @@ export function ensureNativeBridgePort(): Promise<number | undefined> {
       buffer = buffer.slice(newline + 1);
       return;
     }
-    child.stdout?.removeListener("data", onData);
-    const stdout = child.stdout as unknown as { unref?: () => void } | null;
-    const stdin = child.stdin as unknown as { unref?: () => void } | null;
-    stdout?.unref?.();
-    stdin?.unref?.();
-    child.unref();
     finish(Number(match[1]));
   };
   const onError = (): void => {
+    if (settled) {
+      clearBridgeState(child);
+      return;
+    }
     finish(undefined);
   };
   const onExit = (): void => {
-    if (bridgeChild === child) {
-      bridgeChild = undefined;
-      bridgePortPromise = undefined;
-      spawnedBinary = undefined;
+    if (settled) {
+      clearBridgeState(child);
+      return;
     }
     finish(undefined);
   };
   child.stdout?.on("data", onData);
-  child.once("error", onError);
-  child.once("exit", onExit);
+  child.on("error", onError);
+  child.on("exit", onExit);
+  const timer = setTimeout(() => {
+    finish(undefined);
+  }, 5000);
+  timer.unref();
   return promise;
 }
 
-/** Terminate the sidecar when the host process exits or the selected agy binary changes. */
+/** Terminate the sidecar and cancel pending bridge builds at final shutdown. */
 export function shutdownNativeBridge(): void {
-  bridgeChild?.kill();
+  bridgeGeneration += 1;
+  const child = bridgeChild;
   bridgeChild = undefined;
   bridgePortPromise = undefined;
   spawnedBinary = undefined;
+  if (child) {
+    try {
+      child.kill();
+    } catch {
+      // The process is already gone.
+    }
+  }
+  cancelNativeHttpBuilds();
+  const waiters = [...shutdownWaiters];
+  shutdownWaiters.clear();
+  for (const waiter of waiters) waiter();
 }
 
 process.once("exit", () => {
-  bridgeChild?.kill();
+  try {
+    bridgeChild?.kill();
+  } catch {
+    // The process is already gone.
+  }
+  cancelNativeHttpBuilds();
 });

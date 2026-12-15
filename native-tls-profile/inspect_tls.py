@@ -1,4 +1,4 @@
-import sys,os,struct,mmap,hashlib,json
+import sys,struct,mmap,hashlib,json
 from struct import unpack_from as get
 
 def check(cond, reason):
@@ -20,20 +20,20 @@ def android_rela(b,off,size,want,out):
     check(count>0 and remaining<0x1000000,'Android packed relocation count')
     while remaining>0:
         gsize,i=sleb(i); flags,i=sleb(i); check(gsize>0 and gsize<=remaining,'Android packed relocation group')
-        goff=0;ginfo=0;gadd=0;has_addend=bool(flags&8)
+        goff=0;ginfo=0;has_addend=bool(flags&8);grouped_addend=has_addend and bool(flags&4)
         if flags&2:goff,i=sleb(i)
         if flags&1:ginfo,i=sleb(i)
-        if has_addend and flags&4:gadd,i=sleb(i)
+        if not has_addend:addend=0
+        if grouped_addend:
+            ad,i=sleb(i); addend+=ad
         for _ in range(gsize):
             if flags&2:d=goff
             else:d,i=sleb(i)
             offset+=d
             if flags&1:info=ginfo
             else:info,i=sleb(i)
-            if has_addend:
-                if flags&4:ad=gadd
-                else:ad,i=sleb(i)
-                addend+=ad
+            if has_addend and not grouped_addend:
+                ad,i=sleb(i); addend+=ad
             if info&0xffffffff==want:out[offset]=addend
         remaining-=gsize
     check(i==len(view),'trailing Android packed relocation bytes')
@@ -156,6 +156,7 @@ class Binary:
                 q+=8
         return bytes(raw)
     def raw(self,name):
+        check(name in self.fn,'missing crypto/tls.'+name)
         a,b=self.fn[name]
         p=self.file(a,b-a)
         return self.b[p:p+(b-a)],a
@@ -235,14 +236,30 @@ class Amd64Ops:
     def cmpw_imms(self,name):
         data,pc=self.b.raw(name); out=[]; n=len(data); i=0
         while i+2<n:
-            if data[i]==0x66:
-                j=i+1
-                if j<n and 0x40<=data[j]<=0x4f: j+=1
-                if j+1<n and data[j]==0x3d:
-                    if j+3<=n: out.append((pc+i,get('<H',data,j+1)[0])); i=j+3; continue
-                if j+1<n and data[j] in (0x81,0x83):
+            if data[i]!=0x66:
+                i+=1; continue
+            j=i+1; rex=0
+            if j<n and 0x40<=data[j]<=0x4f:
+                rex=data[j]; j+=1
+            if j+1>=n:
+                i+=1; continue
+            op=data[j]
+            if op==0x3d:
+                size=4 if rex&8 else 2
+                if j+1+size<=n:
+                    if not rex&8: out.append((pc+i,get('<H',data,j+1)[0]))
+                    i=j+1+size; continue
+            elif op in (0x81,0x83):
+                try:
                     k,mem,disp,sib,modrm,reg,rm=parse_modrm(data,j+1)
-                    if k+2<=n: out.append((pc+i,get('<H',data,k)[0])); i=k+2; continue
+                except (IndexError,struct.error):
+                    break
+                size=4 if rex&8 and op==0x81 else 1 if op==0x83 else 2
+                if k+size<=n:
+                    if not rex&8 and reg==7:
+                        v=get('<H',data,k)[0] if op==0x81 else signed(data[k],8)&0xffff
+                        out.append((pc+i,v))
+                    i=k+size; continue
             i+=1
         return out
     def slices(self,name):

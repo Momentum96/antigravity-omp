@@ -1,4 +1,4 @@
-from inspect_tls import Binary,Amd64Ops,check,get,hashlib,json,sys,os,struct
+from inspect_tls import Binary,Amd64Ops,check,get,json,sys,struct
 from pathlib import Path
 root=Path(__file__).resolve().parent
 make='(*Conn).makeClientHello'; grease='newGreaseECHExtension'; marshal='(*clientHelloMsg).marshalMsg'
@@ -35,59 +35,96 @@ def stores(b,n,mask,pattern):
             if v!=None:yield v
         prev=w
 
-def derive_arm64(b):
-    aes,other=slices(b,'(*Config).cipherSuites'); fips,t13,other13=slices(b,make)
-    disabled=list(stores(b,'map.init.1',0xffc003e0,0x790003e0))
+def take_slices(values,count,reason):
+    values=list(values)
+    check(len(values)>=count,reason)
+    return values[:count]
+
+def validate_ciphers(aes,other,t13,other13,disabled):
     check(len(disabled)==12 and set(disabled)<=set(aes) and set(aes)==set(other) and set(t13)==set(other13),'cipher slices or disabled map')
-    c=[x for x in aes if x not in disabled]+t13
-    versions,restricted=slices(b,'(*Config).supportedVersions')
-    floors=[(w>>10)&4095 for pc,w in b.ops('(*Config).supportedVersions') if w&0xffc0001f==0x7100001f and (w>>10)&4095 in versions]
+    return [x for x in aes if x not in disabled]+t13
+
+def validate_versions(versions,floors):
     check(len(floors)==4,'minimum TLS version gates')
-    versions=[v for v in versions if v>=floors[1]]
-    moves=lambda n:[x for _,_,x in b.moves(n)]
-    g=moves('curvePreferenceOrder'); pred='defaultCurveEnabled'; enabled=moves(pred)
-    [(pc,tab)]=[(pc,a) for pc,a,k in b.refs(pred) if k=='add']
-    mask=b.data(tab,7);check(len(g)==12 and len(enabled)==3 and set(mask)<={0,1},'group gates')
-    groups=[x for x in g[8:]+g[:4] if x in enabled or 23<=x<=29 and mask[x-23]]
-    shares=moves('(*Config).clientKeyShares')[-2:];check(shares[0]==groups[0] and shares[1] in groups,'key share conditional')
-    lengths={4588:1216,24:97};check(set(shares)<=lengths.keys(),'unknown key exchange')
-    sigs=moves('enabledSignatureAlgorithms');check(len(sigs)==15,'signature constructor')
+    return [v for v in versions if v>=floors[1]]
+
+def validate_groups(g,enabled,mask):
+    check(len(g)==12 and len(enabled)==3 and mask is not None and len(mask)==7 and set(mask)<={0,1},'group gates')
+    return [x for x in g[8:]+g[:4] if x in enabled or 23<=x<=29 and mask[x-23]]
+
+def validate_shares(groups,shares):
+    check(shares is not None and len(shares)==2 and groups and shares[0]==groups[0] and shares[1] in groups,'key share conditional')
+    lengths={4588:1216,24:97}
+    check(set(shares)<=lengths.keys(),'unknown key exchange')
+    return [[x,lengths[x]] for x in shares]
+
+def validate_signatures(sigs):
+    check(len(sigs)==15,'signature constructor')
     sigs=[x for x in sigs if x>>8!=2]
     check(set(sigs)==SIGNATURES,'public signature support')
-    check(set(c)==CIPHERS,'public cipher support')
+    return sigs
+
+def validate_public(ciphers,groups,versions):
+    check(set(ciphers)==CIPHERS,'public cipher support')
     check(set(groups)==GROUPS and versions==[772,771],'public group/version support')
+
+def validate_extensions(exts):
+    check(exts==EXTENSIONS_RAW,f'marshal ext stores {exts}')
+    return [x for x in exts if x not in EXTENSIONS_IGNORED]
+
+def build_profile(ciphers,groups,shares,signatures,versions,extensions,ids,methods,name,tag):
+    check('crypto/ecdh.(*x25519Curve).GenerateKey' in methods and ids==[1,1,2,3],'HPKE suite or KEM')
+    body=34+1+2+2*len(ciphers)+2+2+9+name+4+5+5+2*len(extensions[extensions.index(5):])
+    payload=((body+31)//32)*32+tag
+    return dict(ciphers=ciphers,groups=groups,signatures=signatures,versions=versions,extensions=extensions,shares=shares,ech=dict(kdf=ids[0],aeads=ids[1:],maxName=name,tag=tag,enc=32,payload=payload,total=42+payload))
+
+def derive_arm64(b):
+    aes,other=take_slices(slices(b,'(*Config).cipherSuites'),2,'cipher slices missing')
+    fips,t13,other13=take_slices(slices(b,make),3,'cipher slices missing')
+    disabled=list(stores(b,'map.init.1',0xffc003e0,0x790003e0))
+    c=validate_ciphers(aes,other,t13,other13,disabled)
+    versions,restricted=take_slices(slices(b,'(*Config).supportedVersions'),2,'version slices missing')
+    floors=[(w>>10)&4095 for pc,w in b.ops('(*Config).supportedVersions') if w&0xffc0001f==0x7100001f and (w>>10)&4095 in versions]
+    versions=validate_versions(versions,floors)
+    moves=lambda n:[x for _,_,x in b.moves(n)]
+    g=moves('curvePreferenceOrder'); pred='defaultCurveEnabled'; enabled=moves(pred)
+    adds=[(pc,a) for pc,a,k in b.refs(pred) if k=='add']
+    check(len(adds)==1,'group gates')
+    pc,tab=adds[0]
+    try:
+        mask=b.data(tab,7)
+    except ValueError:
+        mask=None
+    groups=validate_groups(g,enabled,mask)
+    shares=validate_shares(groups,moves('(*Config).clientKeyShares')[-2:])
+    sigs=validate_signatures(moves('enabledSignatureAlgorithms'))
+    validate_public(c,groups,versions)
     calls=[pc for pc,n in b.calls('advertisedSignatureAlgorithms') if n=='crypto/tls.enabledSignatureAlgorithms']
     check(len(calls)==3 and get('<3I',b.data(calls[-1]+4,12))==(0xaa1f03e3,0xaa1f03e4,0xaa1f03e5),'default ext50 return registers')
-    exts=[(v>>8)|(v&255)<<8 for v in stores(b,marshal,0xffe0fc00,0x78206800)]
-    check(exts==EXTENSIONS_RAW,f'marshal ext stores {exts}')
-    exts=[x for x in exts if x not in EXTENSIONS_IGNORED]
+    exts=validate_extensions([(v>>8)|(v&255)<<8 for v in stores(b,marshal,0xffe0fc00,0x78206800)])
     check('crypto/tls.'+grease in dict(b.calls(make)).values(),'missing GREASE call')
-    [call]=[p for p,n in b.calls(grease) if n=='crypto/tls.encodeInnerClientHello']
+    ech_calls=[p for p,n in b.calls(grease) if n=='crypto/tls.encodeInnerClientHello']
+    check(len(ech_calls)==1,'missing inner ECH call')
+    call=ech_calls[0]
     name=imm(get('<I',b.data(call-4,4))[0]); add=get('<I',b.data(call+8,4))[0]
     check(name and add&0xffc003ff==0x91000022,'inner size and tag arithmetic')
     tag=add>>10&4095
     globals=[a for _,a,k in b.refs(grease) if k=='ldr'][:4]
     ids=[get('<H',b.data(get('<Q',b.data(a,8))[0]+off,2))[0] for a,off in zip(globals,[8,24,24,24])]
     methods=[b.names.get(get('<Q',b.data(a+24,8))[0]) for _,a,k in b.refs(grease) if k=='add']
-    check('crypto/ecdh.(*x25519Curve).GenerateKey' in methods and ids==[1,1,2,3],'HPKE suite or KEM')
-    body=34+1+2+2*len(c)+2+2+9+name+4+5+5+2*len(exts[exts.index(5):])
-    payload=((body+31)//32)*32+tag
-    return dict(ciphers=c,groups=groups,signatures=sigs,versions=versions,extensions=exts,shares=[[x,lengths[x]] for x in shares],ech=dict(kdf=ids[0],aeads=ids[1:],maxName=name,tag=tag,enc=32,payload=payload,total=42+payload))
+    return build_profile(c,groups,shares,sigs,versions,exts,ids,methods,name,tag)
 
 def derive_amd64(b):
     a=Amd64Ops(b)
-    aes_slices=a.slices('(*Config).cipherSuites'); make_slices=a.slices(make)
-    check(len(aes_slices)>=2 and len(make_slices)>=2,'cipher slices missing')
-    aes,other=aes_slices[:2]; fips,t13,other13=make_slices[:3]
+    aes,other=take_slices(a.slices('(*Config).cipherSuites'),2,'cipher slices missing')
+    fips,t13,other13=take_slices(a.slices(make),3,'cipher slices missing')
     disabled=[v for _,v,sz,_,_,_,_ in a.imm_stores('map.init.1') if sz==2]
-    check(len(disabled)==12 and set(disabled)<=set(aes) and set(aes)==set(other) and set(t13)==set(other13),'cipher slices or disabled map')
-    c=[x for x in aes if x not in disabled]+t13
+    c=validate_ciphers(aes,other,t13,other13,disabled)
     vers=a.slices('(*Config).supportedVersions')
     check(vers,'version slices missing')
     versions=max(vers,key=len)
     floors=[v for _,v in a.cmpw_imms('(*Config).supportedVersions') if v in versions]
-    check(len(floors)==4,'minimum TLS version gates')
-    versions=[v for v in versions if v>=floors[1]]
+    versions=validate_versions(versions,floors)
     g=[]
     for _,_,v in a.movabs('curvePreferenceOrder'):
         g+=list(get('<4H',struct.pack('<Q',v)))
@@ -99,32 +136,26 @@ def derive_amd64(b):
                 bts=b.data(t,7)
                 if all(x<=1 for x in bts): mask=bts; break
             except ValueError: pass
-    check(len(g)==12 and len(enabled)==3 and mask and set(mask)<={0,1},'group gates')
-    groups=[x for x in g[8:]+g[:4] if x in enabled or 23<=x<=29 and mask[x-23]]
+    groups=validate_groups(g,enabled,mask)
     shares=None
     for _,v,sz,_,_,_,_ in a.imm_stores('(*Config).clientKeyShares'):
         if sz==4:
             ws=list(get('<2H',struct.pack('<I',v)))
             if all(w in g for w in ws): shares=ws
-    check(shares and shares[0]==groups[0] and shares[1] in groups,'key share conditional')
-    lengths={4588:1216,24:97};check(set(shares)<=lengths.keys(),'unknown key exchange')
+    shares=validate_shares(groups,shares)
     sigs=[]
     for _,v,sz,disp,_,modrm,_ in a.imm_stores('enabledSignatureAlgorithms'):
         if sz==2: sigs.append(v)
         elif sz==4 and disp==2 and modrm==64: sigs+=list(get('<2H',struct.pack('<I',v)))
     for _,_,v in a.movabs('enabledSignatureAlgorithms'):
         sigs+=list(get('<4H',struct.pack('<Q',v)))
-    check(len(sigs)==15,'signature constructor')
-    sigs=[x for x in sigs if x>>8!=2]
-    check(set(sigs)==SIGNATURES,'public signature support')
-    check(set(c)==CIPHERS,'public cipher support')
-    check(set(groups)==GROUPS and versions==[772,771],'public group/version support')
+    sigs=validate_signatures(sigs)
+    validate_public(c,groups,versions)
     exts=[]
     for _,v,sz,disp,sib,_,_ in a.imm_stores(marshal):
         if sz==2 and sib is not None and disp==0 and ((sib>>6)&3)==0 and v!=0:
             exts.append((v>>8)|(v&255)<<8)
-    check(exts==EXTENSIONS_RAW,f'marshal ext stores {exts}')
-    exts=[x for x in exts if x not in EXTENSIONS_IGNORED]
+    exts=validate_extensions(exts)
     calls=a.calls(grease)
     check('crypto/tls.'+grease in dict(a.calls(make)).values(),'missing GREASE call')
     callpc=[p for p,n in calls if n=='crypto/tls.encodeInnerClientHello']
@@ -146,10 +177,7 @@ def derive_amd64(b):
     globals_=[t for p,t,k in a.refs(grease) if k=='ldr'][:4]
     ids=[get('<H',b.data(get('<Q',b.data(gl,8))[0]+off,2))[0] for gl,off in zip(globals_,[8,24,24,24])]
     methods=[b.names.get(get('<Q',b.data(t+24,8))[0]) for p,t,k in a.refs(grease) if k=='add']
-    check('crypto/ecdh.(*x25519Curve).GenerateKey' in methods and ids==[1,1,2,3],'HPKE suite or KEM')
-    body=34+1+2+2*len(c)+2+2+9+name+4+5+5+2*len(exts[exts.index(5):])
-    payload=((body+31)//32)*32+tag
-    return dict(ciphers=c,groups=groups,signatures=sigs,versions=versions,extensions=exts,shares=[[x,lengths[x]] for x in shares],ech=dict(kdf=ids[0],aeads=ids[1:],maxName=name,tag=tag,enc=32,payload=payload,total=42+payload))
+    return build_profile(c,groups,shares,sigs,versions,exts,ids,methods,name,tag)
 
 def derive(b):
     from shape import guard

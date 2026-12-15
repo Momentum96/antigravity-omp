@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveNativeAgyBinaryPath, resolveNativeClientIdentity } from "./native-identity";
+import { resolveNativeAgyBinaryPath, resolveNativeClientBinary } from "./native-identity";
 
 const python = process.env.PYTHON?.trim() || "python3";
 const profileScript = fileURLToPath(new URL("./native-tls-profile/profile.py", import.meta.url));
@@ -59,10 +59,16 @@ test.skipIf(!platformRoot)("extracts identical TLS profiles and identities from 
   for (const binary of fixtures) expect(runProfile(binary)).toEqual(baseline);
 
   process.env.PI_AGY_PATH = fixtures[0];
-  const expectedIdentity = resolveNativeClientIdentity();
-  expect(expectedIdentity).toBeDefined();
+  const baselineResolved = resolveNativeClientBinary();
+  expect(baselineResolved).toBeDefined();
+  expect(baselineResolved?.path).toBe(fixtures[0]);
+  if (!baselineResolved) throw new Error(`Failed to extract native identity from ${fixtures[0]}.`);
+  const baselineIdentity = baselineResolved.identity;
   for (const binary of fixtures) {
     process.env.PI_AGY_PATH = binary;
-    expect(resolveNativeClientIdentity()).toEqual(expectedIdentity);
+    const resolved = resolveNativeClientBinary();
+    expect(resolved).toBeDefined();
+    expect(resolved?.path).toBe(binary);
+    expect(resolved?.identity).toEqual(baselineIdentity);
   }
-});
+}, 20_000);

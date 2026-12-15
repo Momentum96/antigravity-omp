@@ -11,20 +11,26 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -56,7 +62,7 @@ type tlsSpec struct {
 	Passphrase         string   `json:"passphrase,omitempty"`
 	RejectUnauthorized *bool    `json:"rejectUnauthorized,omitempty"`
 	ServerName         string   `json:"serverName,omitempty"`
-	SkipHostname       bool     `json:"skipHostname,omitempty"`
+	VerifyURL          string   `json:"verifyUrl,omitempty"`
 }
 
 type requestSpec struct {
@@ -82,8 +88,7 @@ type bridgeError struct {
 	Code    string `json:"code,omitempty"`
 }
 
-func (e *bridgeError) Error() string        { return e.Message }
-func (e *bridgeError) Is(target error) bool { return e == target }
+func (e *bridgeError) Error() string { return e.Message }
 
 var (
 	errTCPDialTimeout    = &bridgeError{Kind: "error", Message: "Antigravity TCP dial timed out.", Code: "ETIMEDOUT"}
@@ -102,22 +107,8 @@ type responseMeta struct {
 	Error      *bridgeError `json:"error,omitempty"`
 }
 
-type preflightResult struct {
-	OK    bool         `json:"ok"`
-	Peer  *peerInfo    `json:"peer,omitempty"`
-	Error *bridgeError `json:"error,omitempty"`
-}
-
 type peerInfo struct {
-	Raw            string `json:"raw"`
-	Subject        string `json:"subject"`
-	Issuer         string `json:"issuer"`
-	SubjectAltName string `json:"subjectAltName"`
-	ValidFrom      string `json:"validFrom"`
-	ValidTo        string `json:"validTo"`
-	SerialNumber   string `json:"serialNumber"`
-	Fingerprint    string `json:"fingerprint"`
-	Fingerprint256 string `json:"fingerprint256"`
+	Raw string `json:"raw"`
 }
 
 type bufferedConn struct {
@@ -127,17 +118,44 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
-type combinedReadCloser struct {
-	io.Reader
-	closers []io.Closer
+type lazyGzipReadCloser struct {
+	source  io.ReadCloser
+	reader  *gzip.Reader
+	initErr error
+	closed  bool
 }
 
-func (c *combinedReadCloser) Close() error {
+func (c *lazyGzipReadCloser) Read(p []byte) (int, error) {
+	if c.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if c.reader == nil {
+		if c.initErr != nil {
+			return 0, c.initErr
+		}
+		reader, err := gzip.NewReader(c.source)
+		if err != nil {
+			c.initErr = err
+			return 0, err
+		}
+		c.reader = reader
+	}
+	return c.reader.Read(p)
+}
+
+func (c *lazyGzipReadCloser) Close() error {
+	if c.closed {
+		return nil
+	}
+	c.closed = true
 	var first error
-	for _, closer := range c.closers {
-		if err := closer.Close(); err != nil && first == nil {
+	if c.reader != nil {
+		if err := c.reader.Close(); err != nil && first == nil {
 			first = err
 		}
+	}
+	if err := c.source.Close(); err != nil && first == nil {
+		first = err
 	}
 	return first
 }
@@ -145,12 +163,13 @@ func (c *combinedReadCloser) Close() error {
 type connTrackerKey struct{}
 
 type connectionTracker struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	stop   func() bool
-	mu     sync.Mutex
-	conns  map[*trackedConn]struct{}
-	closed bool
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stop    func() bool
+	mu      sync.Mutex
+	conns   map[*trackedConn]struct{}
+	closed  bool
+	aborted bool
 }
 
 type trackedConn struct {
@@ -167,73 +186,57 @@ func (c *trackedConn) Close() error {
 func newConnectionTracker(parent context.Context) *connectionTracker {
 	ctx, cancel := context.WithCancel(context.Background())
 	tracker := &connectionTracker{ctx: ctx, cancel: cancel, conns: map[*trackedConn]struct{}{}}
+	tracker.mu.Lock()
 	tracker.stop = context.AfterFunc(parent, tracker.abort)
+	tracker.mu.Unlock()
 	return tracker
 }
 
 func (t *connectionTracker) abort() {
+	t.finish(true)
+}
+
+func (t *connectionTracker) finish(closeConns bool) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return
 	}
 	t.closed = true
-	conns := make([]*trackedConn, 0, len(t.conns))
-	for conn := range t.conns {
-		conns = append(conns, conn)
+	if closeConns {
+		t.aborted = true
+	}
+	stop := t.stop
+	t.stop = nil
+	var conns []*trackedConn
+	if closeConns {
+		conns = make([]*trackedConn, 0, len(t.conns))
+		for conn := range t.conns {
+			conns = append(conns, conn)
+		}
 	}
 	t.conns = map[*trackedConn]struct{}{}
 	t.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 	t.cancel()
 	for _, conn := range conns {
 		_ = conn.Conn.Close()
 	}
 }
 
-func (t *connectionTracker) markEstablished() {
-	t.mu.Lock()
-	t.closed = true
-	t.conns = map[*trackedConn]struct{}{}
-	t.mu.Unlock()
-	if t.stop != nil {
-		t.stop()
-	}
-	t.cancel()
-}
-
-func (t *connectionTracker) cleanup() {
-	t.mu.Lock()
-	if t.stop != nil {
-		t.stop()
-	}
-	if t.closed {
-		t.mu.Unlock()
-		return
-	}
-	t.closed = true
-	conns := make([]*trackedConn, 0, len(t.conns))
-	for conn := range t.conns {
-		conns = append(conns, conn)
-	}
-	t.conns = map[*trackedConn]struct{}{}
-	t.mu.Unlock()
-	t.cancel()
-	for _, conn := range conns {
-		_ = conn.Conn.Close()
-	}
-}
-
-func (t *connectionTracker) wrap(conn net.Conn) net.Conn {
+func (t *connectionTracker) wrap(conn net.Conn) (net.Conn, error) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		_ = conn.Close()
-		return conn
+		return nil, context.Canceled
 	}
 	wrapped := &trackedConn{Conn: conn, tracker: t}
 	t.conns[wrapped] = struct{}{}
 	t.mu.Unlock()
-	return wrapped
+	return wrapped, nil
 }
 
 func (t *connectionTracker) remove(conn *trackedConn) {
@@ -242,29 +245,141 @@ func (t *connectionTracker) remove(conn *trackedConn) {
 	t.mu.Unlock()
 }
 
+// detach hands ownership of an established connection to the caller and
+// removes it from the tracker's pending set. It reports false if the tracker
+// was aborted before the handoff, in which case the caller must close conn and
+// fail the dial.
+func (t *connectionTracker) detach(conn net.Conn) bool {
+	tracked := trackedConnFrom(conn)
+	if tracked == nil || tracked.tracker != t {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.aborted {
+		return false
+	}
+	delete(t.conns, tracked)
+	return true
+}
+
+func trackedConnFrom(conn net.Conn) *trackedConn {
+	switch c := conn.(type) {
+	case *trackedConn:
+		return c
+	case *bufferedConn:
+		return trackedConnFrom(c.Conn)
+	case *tls.Conn:
+		return trackedConnFrom(c.NetConn())
+	default:
+		return nil
+	}
+}
+
 type trackingTransport struct {
-	base *http.Transport
+	base http.RoundTripper
 }
 
 func (t *trackingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	tracker := newConnectionTracker(req.Context())
 	ctx := context.WithValue(req.Context(), connTrackerKey{}, tracker)
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { tracker.markEstablished() },
-	})
 	clone := req.Clone(ctx)
 	resp, err := t.base.RoundTrip(clone)
 	if err != nil {
-		tracker.cleanup()
+		tracker.finish(true)
+		return nil, err
 	}
-	return resp, err
+	tracker.finish(false)
+	return resp, nil
 }
+
+type proxyRouteKey struct{}
+
+type proxyRoute struct {
+	url *url.URL
+}
+
+type routingTransport struct {
+	base *http.Transport
+	spec requestSpec
+}
+
+func (t *routingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxyURL, err := resolveProxy(t.spec, req.URL)
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL != nil && req.URL.Scheme == "http" {
+		return nil, typeError("Plain HTTP is supported only without a proxy.")
+	}
+	ctx := context.WithValue(req.Context(), proxyRouteKey{}, proxyRoute{url: proxyURL})
+	clone := req.Clone(ctx)
+	return t.base.RoundTrip(clone)
+}
+
+func newClientTransport(base *http.Transport, spec requestSpec) http.RoundTripper {
+	return &trackingTransport{base: &routingTransport{base: base, spec: spec}}
+}
+
+const maxTransportPoolSize = 64
 
 var (
 	stateMu              sync.Mutex
 	transportPool        = map[string]*http.Transport{}
+	transportPoolOrder   []string
 	gzipUnsupportedHosts = map[string]bool{}
 )
+
+func transportPoolGetLocked(key string) *http.Transport {
+	transport := transportPool[key]
+	if transport == nil {
+		return nil
+	}
+	transportPoolTouchLocked(key)
+	return transport
+}
+
+func transportPoolTouchLocked(key string) {
+	for index, existing := range transportPoolOrder {
+		if existing == key {
+			copy(transportPoolOrder[index:], transportPoolOrder[index+1:])
+			transportPoolOrder[len(transportPoolOrder)-1] = key
+			return
+		}
+	}
+	transportPoolOrder = append(transportPoolOrder, key)
+}
+
+func transportPoolStoreLocked(key string, transport *http.Transport) []*http.Transport {
+	transportPool[key] = transport
+	transportPoolTouchLocked(key)
+	var evicted []*http.Transport
+	for len(transportPool) > maxTransportPoolSize {
+		oldest := ""
+		found := false
+		if len(transportPoolOrder) > 0 {
+			oldest = transportPoolOrder[0]
+			transportPoolOrder = transportPoolOrder[1:]
+			found = true
+		} else {
+			for candidate := range transportPool {
+				oldest = candidate
+				found = true
+				break
+			}
+		}
+		if !found {
+			break
+		}
+		stale, ok := transportPool[oldest]
+		if !ok {
+			continue
+		}
+		delete(transportPool, oldest)
+		evicted = append(evicted, stale)
+	}
+	return evicted
+}
 
 func main() {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -282,7 +397,6 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/execute", handleExecute)
-	mux.HandleFunc("/preflight", handlePreflight)
 	server := &http.Server{Handler: mux}
 	_ = server.Serve(listener)
 }
@@ -291,68 +405,6 @@ func writeErrorMeta(w http.ResponseWriter, err *bridgeError) {
 	raw, _ := json.Marshal(responseMeta{Error: err})
 	w.Header().Set(metaHeader, base64.StdEncoding.EncodeToString(raw))
 	w.WriteHeader(http.StatusOK)
-}
-
-func handlePreflight(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 128<<20))
-	if err != nil {
-		encodePreflight(w, preflightResult{OK: false, Error: &bridgeError{Message: err.Error()}})
-		return
-	}
-	var spec requestSpec
-	if err := json.Unmarshal(body, &spec); err != nil {
-		encodePreflight(w, preflightResult{OK: false, Error: &bridgeError{Kind: "type", Message: err.Error()}})
-		return
-	}
-	u, err := url.Parse(spec.URL)
-	if err != nil {
-		encodePreflight(w, preflightResult{OK: false, Error: typeError(err.Error())})
-		return
-	}
-	proxyURL, err := resolveProxy(spec, u)
-	if err != nil {
-		encodePreflight(w, preflightResult{OK: false, Error: classifyError(err, r.Context())})
-		return
-	}
-	host := strings.Trim(u.Hostname(), "[]")
-	serverName := spec.TLS.ServerName
-	if serverName == "" {
-		serverName = host
-	}
-	cfg, err := makeTLSConfig(spec.TLS, serverName, true, spec.HTTP2)
-	if err != nil {
-		encodePreflight(w, preflightResult{OK: false, Error: &bridgeError{Message: err.Error()}})
-		return
-	}
-	conn, err := dialTarget(r.Context(), spec, u, proxyURL)
-	if err != nil {
-		encodePreflight(w, preflightResult{OK: false, Error: classifyError(err, r.Context())})
-		return
-	}
-	tlsConn := tls.Client(conn, cfg)
-	stop := context.AfterFunc(r.Context(), func() { _ = tlsConn.Close() })
-	handshakeErr := tlsConn.HandshakeContext(r.Context())
-	stop()
-	if handshakeErr != nil {
-		_ = tlsConn.Close()
-		encodePreflight(w, preflightResult{OK: false, Error: classifyError(handshakeErr, r.Context())})
-		return
-	}
-	var peer *peerInfo
-	if state := tlsConn.ConnectionState(); len(state.PeerCertificates) > 0 {
-		peer = describePeer(state.PeerCertificates[0])
-	}
-	_ = tlsConn.Close()
-	encodePreflight(w, preflightResult{OK: true, Peer: peer})
-}
-
-func encodePreflight(w http.ResponseWriter, result preflightResult) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(result)
 }
 
 func handleExecute(w http.ResponseWriter, r *http.Request) {
@@ -428,13 +480,6 @@ func startRequest(ctx context.Context, spec requestSpec) (*responseMeta, io.Read
 	if (spec.Method != "POST" || !hasBody) && (spec.Method != "GET" || hasBody) {
 		return nil, nil, typeError("Antigravity transport requires a string POST body or a bodyless GET.")
 	}
-	proxyURL, err := resolveProxy(spec, u)
-	if err != nil {
-		return nil, nil, err
-	}
-	if proxyURL != nil && u.Scheme == "http" {
-		return nil, nil, typeError("Plain HTTP is supported only without a proxy.")
-	}
 
 	headers := normaliseHeaders(spec.Headers)
 	originalBody := bodyBytes
@@ -449,22 +494,31 @@ func startRequest(ctx context.Context, spec requestSpec) (*responseMeta, io.Read
 	streamOperation := spec.Method == "POST" && ccpaOperationPath(u.Path) == "/v1internal:streamGenerateContent"
 	streamChunked := streamOperation && hasBody && !compressed
 
-	tr, err := transportFor(spec, proxyURL)
+	tr, err := transportFor(spec)
 	if err != nil {
 		return nil, nil, err
 	}
+	roundTripper := newClientTransport(tr, spec)
 	req, err := buildRequest(ctx, u, spec.Method, bodyBytes, hasBody, headers, streamChunked)
 	if err != nil {
 		return nil, nil, err
 	}
 	redirected := false
-	client := &http.Client{Transport: &trackingTransport{base: tr}, CheckRedirect: redirectPolicy(spec, compressed, streamOperation, &redirected)}
+	newClient := func(generatedGzip bool) *http.Client {
+		return &http.Client{
+			Transport:     roundTripper,
+			CheckRedirect: redirectPolicy(spec, generatedGzip, streamOperation, &redirected),
+		}
+	}
+	client := newClient(compressed)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := redirectErrorResponse(spec, resp); err != nil {
+		return nil, nil, err
+	}
 	if compressed && resp.StatusCode == 415 && !redirected {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32*1024))
 		_ = resp.Body.Close()
 		stateMu.Lock()
 		gzipUnsupportedHosts[u.Host] = true
@@ -478,21 +532,21 @@ func startRequest(ctx context.Context, spec requestSpec) (*responseMeta, io.Read
 			return nil, nil, err
 		}
 		redirected = false
-		client = &http.Client{Transport: &trackingTransport{base: tr}, CheckRedirect: redirectPolicy(spec, false, streamOperation, &redirected)}
+		client = newClient(false)
 		resp, err = client.Do(req)
 		if err != nil {
+			return nil, nil, err
+		}
+		if err := redirectErrorResponse(spec, resp); err != nil {
 			return nil, nil, err
 		}
 	}
 
 	body := resp.Body
 	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
-		gz, gzErr := gzip.NewReader(resp.Body)
-		if gzErr != nil {
-			_ = resp.Body.Close()
-			return nil, nil, gzErr
-		}
-		body = &combinedReadCloser{Reader: gz, closers: []io.Closer{gz, resp.Body}}
+		body = &lazyGzipReadCloser{source: resp.Body}
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("Content-Length")
 	}
 	meta := &responseMeta{
 		Status:     resp.StatusCode,
@@ -644,6 +698,20 @@ func redirectPolicy(spec requestSpec, generatedGzip, streamOperation bool, redir
 	}
 }
 
+func redirectErrorResponse(spec requestSpec, resp *http.Response) error {
+	if spec.Redirect != "error" || resp == nil {
+		return nil
+	}
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return errRedirectForbidden
+	}
+	return nil
+}
+
 func ccpaOperationPath(path string) string {
 	offset := strings.LastIndex(path, "/v1internal")
 	if offset == -1 {
@@ -669,65 +737,127 @@ func parseTimeoutMillis(raw string, fallback time.Duration) time.Duration {
 	return time.Duration(value) * time.Millisecond
 }
 
-func transportFor(spec requestSpec, proxyURL *url.URL) (*http.Transport, error) {
-	proxyText := ""
-	if proxyURL != nil {
-		proxyText = proxyURL.String()
-	}
+func transportFor(spec requestSpec) (*http.Transport, error) {
 	keyData, _ := json.Marshal(struct {
 		TLS                   tlsSpec
-		Proxy                 string
+		ProxyMode             string
+		ProxyURL              string
+		ProxyEnv              proxyEnvConfig
 		ProxyInsecure         bool
 		TCPDialTimeoutMs      string
 		TLSHandshakeTimeoutMs string
 		HTTP2                 bool
-	}{spec.TLS, proxyText, spec.ProxyInsecure, spec.TCPDialTimeoutMs, spec.TLSHandshakeTimeoutMs, spec.HTTP2})
+	}{
+		TLS:                   spec.TLS,
+		ProxyMode:             spec.ProxyMode,
+		ProxyURL:              spec.ProxyURL,
+		ProxyEnv:              spec.ProxyEnv,
+		ProxyInsecure:         spec.ProxyInsecure,
+		TCPDialTimeoutMs:      spec.TCPDialTimeoutMs,
+		TLSHandshakeTimeoutMs: spec.TLSHandshakeTimeoutMs,
+		HTTP2:                 spec.HTTP2,
+	})
 	sum := sha256.Sum256(keyData)
 	key := hex.EncodeToString(sum[:])
 
 	stateMu.Lock()
-	if transport := transportPool[key]; transport != nil {
+	if transport := transportPoolGetLocked(key); transport != nil {
 		stateMu.Unlock()
 		return transport, nil
 	}
 	stateMu.Unlock()
 
-	cfg, err := makeTLSConfig(spec.TLS, spec.TLS.ServerName, false, spec.HTTP2)
+	dialTimeout := parseTimeoutMillis(spec.TCPDialTimeoutMs, 30*time.Second)
+	tlsTimeout := parseTimeoutMillis(spec.TLSHandshakeTimeoutMs, 10*time.Second)
+	cfg, err := makeTLSConfig(spec.TLS, spec.TLS.ServerName, spec.HTTP2, tlsTimeout)
 	if err != nil {
 		return nil, err
 	}
-	dialTimeout := parseTimeoutMillis(spec.TCPDialTimeoutMs, 30*time.Second)
-	tlsTimeout := parseTimeoutMillis(spec.TLSHandshakeTimeoutMs, 10*time.Second)
+	proxyInsecure := spec.ProxyInsecure
+	var proxyRoots *x509.CertPool
+	if !proxyInsecure {
+		proxyRoots, err = loadRootCAs(spec.TLS.CA)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tlsServerName := spec.TLS.ServerName
+	verifyURL := spec.TLS.VerifyURL
+	http2 := spec.HTTP2
 	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		var tracker *connectionTracker
-		if candidate, ok := ctx.Value(connTrackerKey{}).(*connectionTracker); ok {
-			tracker = candidate
-		}
+		tracker := trackerFromContext(ctx)
 		dialCtx := ctx
 		if tracker != nil {
 			dialCtx = tracker.ctx
 		}
-		conn, dialErr := dialer.DialContext(dialCtx, network, addr)
+		conn, dialErr := dialThroughRoute(dialCtx, network, addr, dialer, tracker, proxyURLFromContext(ctx), proxyInsecure, proxyRoots, tlsTimeout)
 		if dialErr != nil {
-			var netErr net.Error
-			if errors.As(dialErr, &netErr) && netErr.Timeout() {
-				return nil, errTCPDialTimeout
-			}
-			// http.Client wraps dial errors in url.Error and may strip
-			// sentinel type through net/http internals; preserve text too.
-			if strings.Contains(dialErr.Error(), "i/o timeout") || strings.Contains(dialErr.Error(), "Client.Timeout") {
-				return nil, errTCPDialTimeout
-			}
 			return nil, dialErr
 		}
-		if tracker != nil {
-			return tracker.wrap(conn), nil
+		if tracker != nil && !tracker.detach(conn) {
+			_ = conn.Close()
+			if dialCtx.Err() != nil {
+				return nil, dialCtx.Err()
+			}
+			return nil, context.Canceled
 		}
 		return conn, nil
 	}
+	dialTLSContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		tracker := trackerFromContext(ctx)
+		dialCtx := ctx
+		if tracker != nil {
+			dialCtx = tracker.ctx
+		}
+		conn, dialErr := dialThroughRoute(dialCtx, network, addr, dialer, tracker, proxyURLFromContext(ctx), proxyInsecure, proxyRoots, tlsTimeout)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		host := tlsServerName
+		if host == "" {
+			host, dialErr = hostnameFromAddr(addr)
+			if dialErr != nil {
+				_ = conn.Close()
+				return nil, dialErr
+			}
+		}
+		handshakeCtx, cancel := context.WithTimeout(dialCtx, tlsTimeout)
+		tlsCfg := cfg.Clone()
+		tlsCfg.ServerName = host
+		if verifyURL != "" {
+			tlsCfg.VerifyConnection = identityVerifierWithContext(handshakeCtx, verifyURL, tlsTimeout, host)
+		}
+		tlsConn := tls.Client(conn, tlsCfg)
+		handshakeErr := tlsConn.HandshakeContext(handshakeCtx)
+		handshakeContextErr := handshakeCtx.Err()
+		cancel()
+		if handshakeErr != nil {
+			_ = conn.Close()
+			if dialCtx.Err() != nil {
+				return nil, dialCtx.Err()
+			}
+			var bridgeErr *bridgeError
+			if errors.As(handshakeErr, &bridgeErr) {
+				return nil, bridgeErr
+			}
+			if errors.Is(handshakeContextErr, context.DeadlineExceeded) || isTimeoutError(handshakeErr) {
+				return nil, errTLSHandshake
+			}
+			return nil, handshakeErr
+		}
+		if tracker != nil && !tracker.detach(conn) {
+			_ = conn.Close()
+			if dialCtx.Err() != nil {
+				return nil, dialCtx.Err()
+			}
+			return nil, context.Canceled
+		}
+		return tlsConn, nil
+	}
 	transport := &http.Transport{
 		DialContext:         dialContext,
+		DialTLSContext:      dialTLSContext,
 		TLSClientConfig:     cfg,
 		TLSHandshakeTimeout: tlsTimeout,
 		MaxIdleConns:        100,
@@ -735,26 +865,329 @@ func transportFor(spec requestSpec, proxyURL *url.URL) (*http.Transport, error) 
 		IdleConnTimeout:     90 * time.Second,
 		DisableCompression:  true,
 	}
-	if spec.HTTP2 {
+	if http2 {
 		transport.ForceAttemptHTTP2 = true
 	} else {
 		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	}
-	if proxyURL != nil {
-		transport.Proxy = http.ProxyURL(proxyURL)
-	}
 	stateMu.Lock()
-	if existing := transportPool[key]; existing != nil {
+	if existing := transportPoolGetLocked(key); existing != nil {
 		stateMu.Unlock()
 		transport.CloseIdleConnections()
 		return existing, nil
 	}
-	transportPool[key] = transport
+	evicted := transportPoolStoreLocked(key, transport)
 	stateMu.Unlock()
+	for _, stale := range evicted {
+		stale.CloseIdleConnections()
+	}
 	return transport, nil
 }
 
-func makeTLSConfig(spec tlsSpec, serverName string, forceSkipHostname bool, http2 bool) (*tls.Config, error) {
+const proxyConnectTimeout = time.Minute
+
+func trackerFromContext(ctx context.Context) *connectionTracker {
+	tracker, _ := ctx.Value(connTrackerKey{}).(*connectionTracker)
+	return tracker
+}
+
+func proxyURLFromContext(ctx context.Context) *url.URL {
+	route, _ := ctx.Value(proxyRouteKey{}).(proxyRoute)
+	return route.url
+}
+
+func hostnameFromAddr(addr string) (string, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", err
+	}
+	return host, nil
+}
+
+func proxyTunnelError(dialCtx context.Context, err error) error {
+	if dialCtx.Err() != nil {
+		return dialCtx.Err()
+	}
+	if isTimeoutError(err) {
+		return errTCPDialTimeout
+	}
+	return err
+}
+
+func dialThroughRoute(
+	dialCtx context.Context,
+	network, addr string,
+	dialer *net.Dialer,
+	tracker *connectionTracker,
+	proxyURL *url.URL,
+	proxyInsecure bool,
+	proxyRoots *x509.CertPool,
+	tlsTimeout time.Duration,
+) (net.Conn, error) {
+	if proxyURL == nil {
+		conn, dialErr := dialer.DialContext(dialCtx, network, addr)
+		if dialErr != nil {
+			return nil, normalizeDialError(dialErr)
+		}
+		if tracker != nil {
+			wrapped, wrapErr := tracker.wrap(conn)
+			if wrapErr != nil {
+				if dialCtx.Err() != nil {
+					return nil, dialCtx.Err()
+				}
+				return nil, wrapErr
+			}
+			return wrapped, nil
+		}
+		return conn, nil
+	}
+	if proxyURL.Hostname() == "" {
+		return nil, typeError("Antigravity transport supports HTTP and HTTPS CONNECT proxies.")
+	}
+	proxyAddr := proxyDialAddress(proxyURL)
+	rawConn, dialErr := dialer.DialContext(dialCtx, network, proxyAddr)
+	if dialErr != nil {
+		return nil, normalizeDialError(dialErr)
+	}
+	rawTunnel := net.Conn(rawConn)
+	if tracker != nil {
+		wrapped, wrapErr := tracker.wrap(rawTunnel)
+		if wrapErr != nil {
+			if dialCtx.Err() != nil {
+				return nil, dialCtx.Err()
+			}
+			return nil, wrapErr
+		}
+		rawTunnel = wrapped
+	}
+	conn := rawTunnel
+	stop := context.AfterFunc(dialCtx, func() { _ = rawTunnel.Close() })
+	defer stop()
+	closeTunnel := func() { _ = rawTunnel.Close() }
+
+	if strings.EqualFold(proxyURL.Scheme, "https") {
+		proxyCfg := &tls.Config{
+			ServerName:         proxyURL.Hostname(),
+			NextProtos:         []string{"http/1.1"},
+			InsecureSkipVerify: proxyInsecure,
+		}
+		if !proxyInsecure {
+			proxyCfg.RootCAs = proxyRoots
+		}
+		proxyTLS := tls.Client(conn, proxyCfg)
+		handshakeCtx, cancel := context.WithTimeout(dialCtx, tlsTimeout)
+		handshakeErr := proxyTLS.HandshakeContext(handshakeCtx)
+		handshakeContextErr := handshakeCtx.Err()
+		cancel()
+		if handshakeErr != nil {
+			closeTunnel()
+			if dialCtx.Err() != nil {
+				return nil, dialCtx.Err()
+			}
+			if errors.Is(handshakeContextErr, context.DeadlineExceeded) || isTimeoutError(handshakeErr) {
+				return nil, errTLSHandshake
+			}
+			return nil, handshakeErr
+		}
+		conn = proxyTLS
+	}
+	if err := conn.SetDeadline(time.Now().Add(proxyConnectTimeout)); err != nil {
+		closeTunnel()
+		if dialCtx.Err() != nil {
+			return nil, dialCtx.Err()
+		}
+		return nil, normalizeDialError(err)
+	}
+	connect := "CONNECT " + addr + " HTTP/1.1\r\nHost: " + addr +
+		"\r\nUser-Agent: Go-http-client/1.1\r\n"
+	if proxyURL.User != nil {
+		password, _ := proxyURL.User.Password()
+		auth := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + password))
+		connect += "Proxy-Authorization: Basic " + auth + "\r\n"
+	}
+	connect += "\r\n"
+	if _, writeErr := io.WriteString(conn, connect); writeErr != nil {
+		closeTunnel()
+		return nil, proxyTunnelError(dialCtx, writeErr)
+	}
+	reader := bufio.NewReader(conn)
+	statusLine, readErr := reader.ReadString('\n')
+	if readErr != nil {
+		closeTunnel()
+		return nil, proxyTunnelError(dialCtx, readErr)
+	}
+	status := strings.TrimSpace(statusLine)
+	for {
+		headerLine, headerErr := reader.ReadString('\n')
+		if headerErr != nil {
+			closeTunnel()
+			return nil, proxyTunnelError(dialCtx, headerErr)
+		}
+		if strings.TrimSpace(headerLine) == "" {
+			break
+		}
+	}
+	parts := strings.SplitN(status, " ", 3)
+	if len(parts) < 2 || parts[1] != "200" {
+		closeTunnel()
+		return nil, fmt.Errorf("proxy CONNECT failed: %s", status)
+	}
+	if clearErr := conn.SetDeadline(time.Time{}); clearErr != nil {
+		closeTunnel()
+		if dialCtx.Err() != nil {
+			return nil, dialCtx.Err()
+		}
+		return nil, clearErr
+	}
+	return &bufferedConn{Conn: conn, reader: reader}, nil
+}
+
+func proxyDialAddress(proxyURL *url.URL) string {
+	port := proxyURL.Port()
+	if port == "" {
+		if strings.EqualFold(proxyURL.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(proxyURL.Hostname(), port)
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// http.Client wraps dial errors in url.Error and may strip
+	// sentinel type through net/http internals; preserve text too.
+	message := err.Error()
+	return strings.Contains(message, "i/o timeout") || strings.Contains(message, "Client.Timeout")
+}
+
+func normalizeDialError(err error) error {
+	if isTimeoutError(err) {
+		return errTCPDialTimeout
+	}
+	return err
+}
+
+type identityCallbackRequest struct {
+	Hostname string   `json:"hostname"`
+	Peer     peerInfo `json:"peer"`
+}
+
+type identityCallbackResponse struct {
+	OK    bool         `json:"ok"`
+	Error *bridgeError `json:"error,omitempty"`
+}
+
+func loadRootCAs(cas []string) (*x509.CertPool, error) {
+	if len(cas) == 0 {
+		return nil, nil
+	}
+	roots := x509.NewCertPool()
+	for _, ca := range cas {
+		if !roots.AppendCertsFromPEM([]byte(ca)) {
+			return nil, errors.New("failed to parse CA certificates")
+		}
+	}
+	return roots, nil
+}
+
+func identityVerifier(verifyURL string, timeout time.Duration, hostname ...string) func(tls.ConnectionState) error {
+	return identityVerifierWithContext(context.Background(), verifyURL, timeout, hostname...)
+}
+
+func identityVerifierWithContext(parent context.Context, verifyURL string, timeout time.Duration, hostname ...string) func(tls.ConnectionState) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	explicitHostname := ""
+	if len(hostname) > 0 {
+		explicitHostname = hostname[0]
+	}
+	return func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 {
+			return errors.New("tls: server sent no certificates")
+		}
+		effectiveHostname := state.ServerName
+		if explicitHostname != "" {
+			effectiveHostname = explicitHostname
+		}
+		payload, err := json.Marshal(identityCallbackRequest{
+			Hostname: effectiveHostname,
+			Peer: peerInfo{
+				Raw: base64.StdEncoding.EncodeToString(state.PeerCertificates[0].Raw),
+			},
+		})
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, verifyURL, bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return err
+		}
+		var answer identityCallbackResponse
+		parseErr := json.Unmarshal(body, &answer)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if parseErr == nil && answer.Error != nil {
+				callbackErr := *answer.Error
+				if callbackErr.Kind == "" {
+					callbackErr.Kind = "error"
+				}
+				return &callbackErr
+			}
+			return fmt.Errorf("TLS identity callback failed with status %d", resp.StatusCode)
+		}
+		if parseErr != nil {
+			return fmt.Errorf("invalid TLS identity callback response: %w", parseErr)
+		}
+		if answer.OK {
+			return nil
+		}
+		if answer.Error != nil {
+			callbackErr := *answer.Error
+			if callbackErr.Kind == "" {
+				callbackErr.Kind = "error"
+			}
+			return &callbackErr
+		}
+		return errors.New("TLS identity callback denied connection")
+	}
+}
+
+func makeTLSConfig(spec tlsSpec, serverName string, http2 bool, handshakeTimeout time.Duration) (*tls.Config, error) {
 	nextProtos := []string{"http/1.1"}
 	if http2 {
 		nextProtos = []string{"h2", "http/1.1"}
@@ -763,14 +1196,11 @@ func makeTLSConfig(spec tlsSpec, serverName string, forceSkipHostname bool, http
 		ServerName: serverName,
 		NextProtos: nextProtos,
 	}
-	var roots *x509.CertPool
-	if len(spec.CA) > 0 {
-		roots = x509.NewCertPool()
-		for _, ca := range spec.CA {
-			if !roots.AppendCertsFromPEM([]byte(ca)) {
-				return nil, errors.New("failed to parse CA certificates")
-			}
-		}
+	roots, err := loadRootCAs(spec.CA)
+	if err != nil {
+		return nil, err
+	}
+	if roots != nil {
 		cfg.RootCAs = roots
 	}
 	if spec.Cert != "" || spec.Key != "" {
@@ -795,7 +1225,9 @@ func makeTLSConfig(spec tlsSpec, serverName string, forceSkipHostname bool, http
 	}
 	if !rejectUnauthorized {
 		cfg.InsecureSkipVerify = true
-	} else if spec.SkipHostname || forceSkipHostname {
+	} else if spec.VerifyURL != "" {
+		// Identity callbacks replace Go's hostname check, but chain
+		// verification must still run before the callback.
 		cfg.InsecureSkipVerify = true
 		cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 {
@@ -821,13 +1253,54 @@ func makeTLSConfig(spec tlsSpec, serverName string, forceSkipHostname bool, http
 			return err
 		}
 	}
+	if spec.VerifyURL != "" {
+		if serverName != "" {
+			cfg.VerifyConnection = identityVerifier(spec.VerifyURL, handshakeTimeout, serverName)
+		} else {
+			cfg.VerifyConnection = identityVerifier(spec.VerifyURL, handshakeTimeout)
+		}
+	}
 	return cfg, nil
+}
+
+var (
+	oidPBES2          = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 5, 13}
+	oidPBKDF2         = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 5, 12}
+	oidHMACWithSHA1   = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 7}
+	oidHMACWithSHA256 = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 9}
+	oidHMACWithSHA384 = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 10}
+	oidHMACWithSHA512 = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 11}
+	oidAES128CBC      = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 2}
+	oidAES192CBC      = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 22}
+	oidAES256CBC      = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 42}
+)
+
+type algorithmIdentifier struct {
+	Algorithm  asn1.ObjectIdentifier
+	Parameters asn1.RawValue `asn1:"optional"`
+}
+
+type encryptedPrivateKeyInfo struct {
+	EncryptionAlgorithm algorithmIdentifier
+	EncryptedData       []byte
+}
+
+type pbes2Params struct {
+	KeyDerivationFunc algorithmIdentifier
+	EncryptionScheme  algorithmIdentifier
 }
 
 func decryptPEM(keyPEM, password []byte) ([]byte, error) {
 	block, _ := pem.Decode(keyPEM)
 	if block == nil {
 		return nil, errors.New("failed to decode PEM key")
+	}
+	if block.Type == "ENCRYPTED PRIVATE KEY" {
+		der, err := decryptPKCS8PrivateKey(block.Bytes, password)
+		if err != nil {
+			return nil, err
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
 	}
 	if _, encrypted := block.Headers["Proc-Type"]; !encrypted {
 		return keyPEM, nil
@@ -837,6 +1310,208 @@ func decryptPEM(keyPEM, password []byte) ([]byte, error) {
 		return nil, err
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: der}), nil
+}
+
+func decryptPKCS8PrivateKey(der, password []byte) ([]byte, error) {
+	var info encryptedPrivateKeyInfo
+	rest, err := asn1.Unmarshal(der, &info)
+	if err != nil || len(rest) != 0 {
+		return nil, errors.New("failed to decode encrypted PKCS#8 key")
+	}
+	if !info.EncryptionAlgorithm.Algorithm.Equal(oidPBES2) {
+		return nil, fmt.Errorf("unsupported encrypted PKCS#8 algorithm: %v", info.EncryptionAlgorithm.Algorithm)
+	}
+	var params pbes2Params
+	rest, err = asn1.Unmarshal(info.EncryptionAlgorithm.Parameters.FullBytes, &params)
+	if err != nil || len(rest) != 0 {
+		return nil, errors.New("invalid PBES2 parameters")
+	}
+	if !params.KeyDerivationFunc.Algorithm.Equal(oidPBKDF2) {
+		return nil, fmt.Errorf("unsupported PBES2 key derivation function: %v", params.KeyDerivationFunc.Algorithm)
+	}
+	var keyLen int
+	switch {
+	case params.EncryptionScheme.Algorithm.Equal(oidAES128CBC):
+		keyLen = 16
+	case params.EncryptionScheme.Algorithm.Equal(oidAES192CBC):
+		keyLen = 24
+	case params.EncryptionScheme.Algorithm.Equal(oidAES256CBC):
+		keyLen = 32
+	default:
+		return nil, fmt.Errorf("unsupported PBES2 encryption scheme: %v", params.EncryptionScheme.Algorithm)
+	}
+	var iv []byte
+	rest, err = asn1.Unmarshal(params.EncryptionScheme.Parameters.FullBytes, &iv)
+	if err != nil || len(rest) != 0 || len(iv) != aes.BlockSize {
+		return nil, errors.New("invalid AES-CBC IV")
+	}
+	salt, iterations, keyLength, prfOID, err := parsePBKDF2Params(params.KeyDerivationFunc.Parameters.FullBytes)
+	if err != nil {
+		return nil, err
+	}
+	if keyLength != 0 && keyLength != keyLen {
+		return nil, errors.New("PBKDF2 key length does not match AES key size")
+	}
+	prf, err := pbkdf2PRF(prfOID)
+	if err != nil {
+		return nil, err
+	}
+	key := pbkdf2Key(password, salt, iterations, keyLen, prf)
+	data := info.EncryptedData
+	if len(data) == 0 || len(data)%aes.BlockSize != 0 {
+		return nil, errors.New("invalid encrypted PKCS#8 ciphertext length")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	plaintext := make([]byte, len(data))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plaintext, data)
+	unpadded, err := stripPKCS7Padding(plaintext)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := x509.ParsePKCS8PrivateKey(unpadded); err != nil {
+		return nil, fmt.Errorf("failed to decrypt PKCS#8 private key: %w", err)
+	}
+	return unpadded, nil
+}
+
+func parsePBKDF2Params(data []byte) ([]byte, int, int, asn1.ObjectIdentifier, error) {
+	var sequence asn1.RawValue
+	rest, err := asn1.Unmarshal(data, &sequence)
+	if err != nil || len(rest) != 0 || sequence.Class != asn1.ClassUniversal ||
+		sequence.Tag != asn1.TagSequence || !sequence.IsCompound {
+		return nil, 0, 0, nil, errors.New("invalid PBKDF2 parameters")
+	}
+	fields, err := parseASN1SequenceElements(sequence.Bytes)
+	if err != nil || len(fields) < 2 || len(fields) > 4 {
+		return nil, 0, 0, nil, errors.New("invalid PBKDF2 parameters")
+	}
+	if fields[0].Class != asn1.ClassUniversal || fields[0].Tag != asn1.TagOctetString || fields[0].IsCompound {
+		return nil, 0, 0, nil, errors.New("invalid PBKDF2 salt")
+	}
+	salt := append([]byte(nil), fields[0].Bytes...)
+	var iterations int
+	if err := decodeASN1Int(fields[1], &iterations); err != nil || iterations <= 0 {
+		return nil, 0, 0, nil, errors.New("invalid PBKDF2 iteration count")
+	}
+	index := 2
+	keyLength := 0
+	if index < len(fields) && fields[index].Class == asn1.ClassUniversal &&
+		fields[index].Tag == asn1.TagInteger && !fields[index].IsCompound {
+		if err := decodeASN1Int(fields[index], &keyLength); err != nil || keyLength <= 0 {
+			return nil, 0, 0, nil, errors.New("invalid PBKDF2 key length")
+		}
+		index++
+	}
+	prf := oidHMACWithSHA1
+	if index < len(fields) {
+		if len(fields) != index+1 {
+			return nil, 0, 0, nil, errors.New("invalid PBKDF2 parameters")
+		}
+		var algorithm algorithmIdentifier
+		if err := unmarshalExactASN1(fields[index].FullBytes, &algorithm); err != nil {
+			return nil, 0, 0, nil, errors.New("invalid PBKDF2 PRF")
+		}
+		prf = algorithm.Algorithm
+		index++
+	}
+	if index != len(fields) {
+		return nil, 0, 0, nil, errors.New("invalid PBKDF2 parameters")
+	}
+	return salt, iterations, keyLength, prf, nil
+}
+
+func parseASN1SequenceElements(data []byte) ([]asn1.RawValue, error) {
+	var elements []asn1.RawValue
+	for len(data) > 0 {
+		var element asn1.RawValue
+		rest, err := asn1.Unmarshal(data, &element)
+		if err != nil {
+			return nil, err
+		}
+		elements = append(elements, element)
+		data = rest
+	}
+	return elements, nil
+}
+
+func decodeASN1Int(raw asn1.RawValue, out *int) error {
+	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagInteger || raw.IsCompound {
+		return errors.New("invalid ASN.1 integer")
+	}
+	return unmarshalExactASN1(raw.FullBytes, out)
+}
+
+func unmarshalExactASN1(data []byte, out any) error {
+	rest, err := asn1.Unmarshal(data, out)
+	if err != nil {
+		return err
+	}
+	if len(rest) != 0 {
+		return errors.New("trailing ASN.1 data")
+	}
+	return nil
+}
+
+func pbkdf2PRF(oid asn1.ObjectIdentifier) (func() hash.Hash, error) {
+	switch {
+	case oid.Equal(oidHMACWithSHA1):
+		return sha1.New, nil
+	case oid.Equal(oidHMACWithSHA256):
+		return sha256.New, nil
+	case oid.Equal(oidHMACWithSHA384):
+		return sha512.New384, nil
+	case oid.Equal(oidHMACWithSHA512):
+		return sha512.New, nil
+	default:
+		return nil, fmt.Errorf("unsupported PBKDF2 PRF: %v", oid)
+	}
+}
+
+func pbkdf2Key(password, salt []byte, iterations, keyLen int, newHash func() hash.Hash) []byte {
+	hashLen := newHash().Size()
+	blockCount := (keyLen + hashLen - 1) / hashLen
+	derived := make([]byte, 0, blockCount*hashLen)
+	blockIndex := make([]byte, 4)
+	for block := 1; block <= blockCount; block++ {
+		blockIndex[0] = byte(block >> 24)
+		blockIndex[1] = byte(block >> 16)
+		blockIndex[2] = byte(block >> 8)
+		blockIndex[3] = byte(block)
+		mac := hmac.New(newHash, password)
+		mac.Write(salt)
+		mac.Write(blockIndex)
+		u := mac.Sum(nil)
+		blockOut := append([]byte(nil), u...)
+		for iteration := 1; iteration < iterations; iteration++ {
+			mac = hmac.New(newHash, password)
+			mac.Write(u)
+			u = mac.Sum(u[:0])
+			for index := range blockOut {
+				blockOut[index] ^= u[index]
+			}
+		}
+		derived = append(derived, blockOut...)
+	}
+	return derived[:keyLen]
+}
+
+func stripPKCS7Padding(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, errors.New("empty encrypted PKCS#8 plaintext")
+	}
+	padding := int(data[len(data)-1])
+	if padding < 1 || padding > aes.BlockSize || padding > len(data) {
+		return nil, errors.New("invalid encrypted PKCS#8 padding")
+	}
+	for _, value := range data[len(data)-padding:] {
+		if int(value) != padding {
+			return nil, errors.New("invalid encrypted PKCS#8 padding")
+		}
+	}
+	return data[:len(data)-padding], nil
 }
 
 func flattenHeaders(headers http.Header) [][2]string {
@@ -923,7 +1598,7 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, typeError("Antigravity transport supports HTTP and HTTPS CONNECT proxies.")
 	}
-	if proxyURL.Scheme != "http" && proxyURL.Scheme != "https" {
+	if (proxyURL.Scheme != "http" && proxyURL.Scheme != "https") || proxyURL.Hostname() == "" {
 		return nil, typeError("Antigravity transport supports HTTP and HTTPS CONNECT proxies.")
 	}
 	return proxyURL, nil
@@ -987,166 +1662,37 @@ func shouldBypassProxy(env proxyEnvConfig, u *url.URL) bool {
 	return false
 }
 
+var localHostPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+}
+
 func isLocalOrMetadataHost(host string) bool {
-	lower := strings.ToLower(host)
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || lower == "metadata.google.internal" {
 		return true
 	}
-	ip := strings.TrimPrefix(strings.TrimSuffix(lower, "]"), "[")
-	parts := strings.Split(ip, ".")
-	if len(parts) == 4 {
-		a, e1 := strconv.Atoi(parts[0])
-		b, e2 := strconv.Atoi(parts[1])
-		if e1 == nil && e2 == nil {
-			if a == 127 || a == 10 || a == 0 {
-				return true
-			}
-			if a == 169 && b == 254 {
-				return true
-			}
-			if a == 192 && b == 168 {
-				return true
-			}
-			if a == 172 && b >= 16 && b <= 31 {
-				return true
-			}
+	candidate := strings.TrimPrefix(strings.TrimSuffix(lower, "]"), "[")
+	if candidate == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(candidate)
+	if err != nil {
+		return false
+	}
+	addr = addr.WithZone("").Unmap()
+	for _, prefix := range localHostPrefixes {
+		if prefix.Contains(addr) {
+			return true
 		}
-	}
-	if ip == "::1" || ip == "::" {
-		return true
-	}
-	if strings.HasPrefix(ip, "fe8") || strings.HasPrefix(ip, "fe9") || strings.HasPrefix(ip, "fea") || strings.HasPrefix(ip, "feb") {
-		return true
-	}
-	if strings.HasPrefix(ip, "fc") || strings.HasPrefix(ip, "fd") {
-		return true
 	}
 	return false
-}
-
-func dialTarget(ctx context.Context, spec requestSpec, u *url.URL, proxyURL *url.URL) (net.Conn, error) {
-	host := strings.Trim(u.Hostname(), "[]")
-	port := u.Port()
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	targetAddr := net.JoinHostPort(host, port)
-	dialTimeout := parseTimeoutMillis(spec.TCPDialTimeoutMs, 30*time.Second)
-	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
-	if proxyURL == nil {
-		return dialer.DialContext(ctx, "tcp", targetAddr)
-	}
-	proxyAddr := proxyURL.Host
-	if !strings.Contains(proxyAddr, ":") {
-		if strings.EqualFold(proxyURL.Scheme, "https") {
-			proxyAddr = net.JoinHostPort(proxyAddr, "443")
-		} else {
-			proxyAddr = net.JoinHostPort(proxyAddr, "80")
-		}
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
-	if err != nil {
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, errTCPDialTimeout
-		}
-		return nil, err
-	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-
-	reader := bufio.NewReader(conn)
-	if strings.EqualFold(proxyURL.Scheme, "https") {
-		proxyCfg := &tls.Config{ServerName: proxyURL.Hostname(), NextProtos: []string{"http/1.1"}}
-		if spec.ProxyInsecure || os.Getenv("NODE_TLS_REJECT_UNAUTHORIZED") == "0" {
-			proxyCfg.InsecureSkipVerify = true
-		} else if len(spec.TLS.CA) > 0 {
-			pool := x509.NewCertPool()
-			for _, ca := range spec.TLS.CA {
-				_ = pool.AppendCertsFromPEM([]byte(ca))
-			}
-			proxyCfg.RootCAs = pool
-		}
-		proxyTLS := tls.Client(conn, proxyCfg)
-		if err := proxyTLS.HandshakeContext(ctx); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		conn = proxyTLS
-		reader = bufio.NewReader(conn)
-	}
-	connect := "CONNECT " + targetAddr + " HTTP/1.1\r\nHost: " + targetAddr +
-		"\r\nUser-Agent: Go-http-client/1.1\r\n"
-	if proxyURL.User != nil {
-		password, _ := proxyURL.User.Password()
-		auth := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + password))
-		connect += "Proxy-Authorization: Basic " + auth + "\r\n"
-	}
-	connect += "\r\n"
-	if _, err := io.WriteString(conn, connect); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	statusLine, err := reader.ReadString('\n')
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	status := strings.TrimSpace(statusLine)
-	for {
-		headerLine, readErr := reader.ReadString('\n')
-		if readErr != nil {
-			_ = conn.Close()
-			return nil, readErr
-		}
-		if strings.TrimSpace(headerLine) == "" {
-			break
-		}
-	}
-	parts := strings.SplitN(status, " ", 3)
-	if len(parts) < 2 || parts[1] != "200" {
-		_ = conn.Close()
-		return nil, fmt.Errorf("proxy CONNECT failed: %s", status)
-	}
-	stop()
-	return &bufferedConn{Conn: conn, reader: reader}, nil
-}
-
-func describePeer(cert *x509.Certificate) *peerInfo {
-	sum1 := sha1.Sum(cert.Raw)
-	sum256 := sha256.Sum256(cert.Raw)
-	var alt []string
-	for _, name := range cert.DNSNames {
-		alt = append(alt, "DNS:"+name)
-	}
-	for _, ip := range cert.IPAddresses {
-		alt = append(alt, "IP Address:"+ip.String())
-	}
-	for _, email := range cert.EmailAddresses {
-		alt = append(alt, "email:"+email)
-	}
-	return &peerInfo{
-		Raw:            base64.StdEncoding.EncodeToString(cert.Raw),
-		Subject:        cert.Subject.String(),
-		Issuer:         cert.Issuer.String(),
-		SubjectAltName: strings.Join(alt, ", "),
-		ValidFrom:      cert.NotBefore.UTC().Format("Jan 2 15:04:05 2006 GMT"),
-		ValidTo:        cert.NotAfter.UTC().Format("Jan 2 15:04:05 2006 GMT"),
-		SerialNumber:   strings.ToUpper(cert.SerialNumber.Text(16)),
-		Fingerprint:    colonHex(sum1[:]),
-		Fingerprint256: colonHex(sum256[:]),
-	}
-}
-
-func colonHex(data []byte) string {
-	text := strings.ToUpper(hex.EncodeToString(data))
-	parts := make([]string, 0, len(text)/2)
-	for i := 0; i < len(text); i += 2 {
-		parts = append(parts, text[i:i+2])
-	}
-	return strings.Join(parts, ":")
 }

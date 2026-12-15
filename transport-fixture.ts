@@ -6,12 +6,12 @@ import type * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const { key, cert } = (() => {
+function createCertificate(commonName: string, subjectAltName: string) {
   const directory = mkdtempSync(join(tmpdir(), "antigravity-transport-"));
   try {
     writeFileSync(
       join(directory, "openssl.cnf"),
-      "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n",
+      `[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=${commonName}\n[ext]\nsubjectAltName=${subjectAltName}\nbasicConstraints=critical,CA:TRUE\n`,
     );
     execFileSync(
       "openssl",
@@ -39,7 +39,11 @@ export const { key, cert } = (() => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
-})();
+}
+
+export const { key, cert } = createCertificate("localhost", "DNS:localhost,IP:127.0.0.1");
+export const { key: proxyKey, cert: proxyCert } = createCertificate("127.0.0.1", "IP:127.0.0.1");
+export const { key: targetKey, cert: targetCert } = createCertificate("localhost", "DNS:localhost");
 
 export async function listen(server: net.Server) {
   const ready = Promise.withResolvers<void>();

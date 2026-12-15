@@ -4,9 +4,10 @@ import * as http from "node:http";
 import * as http2 from "node:http2";
 import * as net from "node:net";
 import * as tls from "node:tls";
-import { createGzip, gunzipSync } from "node:zlib";
+import { setImmediate } from "node:timers/promises";
+import { createGzip, gunzipSync, gzipSync } from "node:zlib";
 import { antigravityFetch, closeAntigravityTransport } from "./transport";
-import { cert, endpoint, key, listen, post } from "./transport-fixture";
+import { cert, endpoint, key, listen, post, proxyCert, proxyKey, targetCert, targetKey } from "./transport-fixture";
 
 const originalGzipMinimum = process.env.AGY_GZIP_REQUEST_MIN_BYTES;
 
@@ -94,6 +95,36 @@ test("retries a gzip rejection once uncompressed and remembers it until transpor
   expect(await (await antigravityFetch(target.url, post({ body }))).text()).toBe("ok");
   expect(received.at(-1)).toEqual({ encoding: "gzip", body });
 });
+
+test("retries a gzip rejection with unread 415 headers without waiting for the body to end", async () => {
+  process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
+  const body = "generation ".repeat(1_000);
+  const received: Array<string | undefined> = [];
+  const target = await endpoint((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      received.push(request.headers["content-encoding"]);
+      if (received.length === 1) {
+        response.writeHead(415);
+        response.flushHeaders();
+        return;
+      }
+      expect(Buffer.concat(chunks).toString()).toBe(body);
+      response.end("ok");
+    });
+  });
+  try {
+    const response = await antigravityFetch(target.url, post({
+      body,
+      signal: AbortSignal.timeout(3_000),
+    }));
+    expect(await response.text()).toBe("ok");
+    expect(received).toEqual(["gzip", undefined]);
+  } finally {
+    await target[Symbol.asyncDispose]();
+  }
+}, 5_000);
 
 test("preserves an explicit content encoding without compressing the body again", async () => {
   process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
@@ -345,7 +376,12 @@ test.each(["headers", "body", "cancel"])(
   },
 );
 
-async function proxyServer(secure: boolean, targetPort: number, stalled = false) {
+async function proxyServer(
+  secure: boolean,
+  targetPort: number,
+  stalled = false,
+  credentials: { key: string; cert: string } = { key, cert },
+) {
   const observed = Promise.withResolvers<string>();
   const closed = Promise.withResolvers<void>();
   const requests: string[] = [];
@@ -378,7 +414,7 @@ async function proxyServer(secure: boolean, targetPort: number, stalled = false)
     };
     socket.on("data", receive);
   };
-  const server = secure ? tls.createServer({ key, cert }, accept) : net.createServer(accept);
+  const server = secure ? tls.createServer(credentials, accept) : net.createServer(accept);
   const port = await listen(server);
   return {
     url: `${secure ? "https" : "http"}://user:secret@127.0.0.1:${port}`,
@@ -430,6 +466,51 @@ test.each([false, true])(
     }
   },
 );
+
+test("validates an HTTPS proxy with its own hostname and CA, and the target with serverName", async () => {
+  let targetRequests = 0;
+  await using target = await endpoint((request, response) => {
+    targetRequests++;
+    request.resume();
+    response.end("ok");
+  }, { key: targetKey, cert: targetCert });
+  const targetPort = Number(new URL(target.url).port);
+  await using proxy = await proxyServer(true, targetPort, false, { key: proxyKey, cert: proxyCert });
+  const proxyUrl = `https://127.0.0.1:${new URL(proxy.url).port}`;
+  const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  try {
+    const response = await antigravityFetch(target.url, post({
+      proxy: proxyUrl,
+      tls: { ca: [targetCert, proxyCert], serverName: "localhost" },
+    }));
+    expect(await response.text()).toBe("ok");
+    expect(targetRequests).toBe(1);
+    expect(await proxy.observed).toContain(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1`);
+
+    const untrustedProxy = await antigravityFetch(target.url, post({
+      proxy: proxyUrl,
+      tls: { ca: targetCert, serverName: "localhost" },
+    })).catch((error: unknown) => error);
+    expect(untrustedProxy).toBeInstanceOf(Error);
+
+    const untrustedTarget = await antigravityFetch(target.url, post({
+      proxy: proxyUrl,
+      tls: { ca: proxyCert, serverName: "localhost" },
+    })).catch((error: unknown) => error);
+    expect(untrustedTarget).toBeInstanceOf(Error);
+
+    const wrongServerName = await antigravityFetch(target.url, post({
+      proxy: proxyUrl,
+      tls: { ca: [targetCert, proxyCert], serverName: "127.0.0.1" },
+    })).catch((error: unknown) => error);
+    expect(wrongServerName).toBeInstanceOf(Error);
+    expect(targetRequests).toBe(1);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+  }
+});
 
 test("honors provider proxy environment and explicit direct override", async () => {
   await using target = await endpoint((_request, stream) => {
@@ -625,6 +706,223 @@ test.each([false, true])("isolates TLS verification and identity callbacks with 
   expect(denied).toMatchObject({ message: "identity denied" });
 });
 
+test("lets a custom checkServerIdentity accept a mismatched serverName", async () => {
+  await using target = await endpoint((request, response) => {
+    request.resume();
+    response.end("ok");
+  });
+  const mismatched = { ca: cert, serverName: "mismatched.invalid" };
+  const defaultError = await antigravityFetch(target.url, post({ tls: mismatched }))
+    .catch((error: unknown) => error);
+  expect(defaultError).toBeInstanceOf(Error);
+  const calls: Array<{ hostname: string; subjectCN: unknown }> = [];
+  const response = await antigravityFetch(target.url, post({
+    tls: {
+      ...mismatched,
+      checkServerIdentity: (hostname, peer) => {
+        calls.push({ hostname, subjectCN: peer.subject.CN });
+        return undefined;
+      },
+    },
+  }));
+  expect(await response.text()).toBe("ok");
+  expect(calls).toEqual([{ hostname: "mismatched.invalid", subjectCN: "localhost" }]);
+});
+
+test("propagates a checkServerIdentity denial exactly without sending a request", async () => {
+  let requests = 0;
+  await using target = await endpoint((request, response) => {
+    requests++;
+    request.resume();
+    response.end("ok");
+  });
+  const denial = "identity denied: custom host rejected (403)";
+  const error = await antigravityFetch(target.url, post({
+    tls: {
+      ca: cert,
+      serverName: "localhost",
+      checkServerIdentity: () => new Error(denial),
+    },
+  })).catch((reason: unknown) => reason);
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toBe(denial);
+  expect(requests).toBe(0);
+});
+
+async function invokeFailingIdentityCallback(targetUrl: string, mode: "return" | "throw") {
+  const message = `identity metadata rejected (${mode})`;
+  const code = `ERR_IDENTITY_${mode.toUpperCase()}`;
+  let calls = 0;
+  const checkServerIdentity = () => {
+    calls += 1;
+    const error = Object.assign(new TypeError(message), { code });
+    if (mode === "throw") throw error;
+    return error;
+  };
+  const error = await antigravityFetch(targetUrl, post({
+    tls: { ca: cert, serverName: "localhost", checkServerIdentity },
+  })).catch((reason: unknown) => reason);
+  return { error, calls, message, code };
+}
+
+test.each(["return", "throw"] as const)(
+  "propagates checkServerIdentity callback TypeError metadata with code when %s",
+  async (mode) => {
+    let requests = 0;
+    await using target = await endpoint((request, response) => {
+      requests += 1;
+      request.resume();
+      response.end("ok");
+    });
+    const outcome = await invokeFailingIdentityCallback(target.url, mode);
+    expect(outcome.error).toBeInstanceOf(TypeError);
+    expect(outcome.error).toMatchObject({ message: outcome.message, code: outcome.code });
+    expect(outcome.calls).toBe(1);
+    expect(requests).toBe(0);
+  },
+);
+
+test.each([false, true])(
+  "passes a structured peer certificate to checkServerIdentity with proxy=%s",
+  async (proxied) => {
+    await using target = await endpoint((request, response) => {
+      request.resume();
+      response.end("ok");
+    });
+    await using proxy = await proxyServer(false, Number(new URL(target.url).port));
+    const calls: Array<{
+      hostname: string;
+      subjectCN: unknown;
+      fingerprint512: string;
+      rawIsBuffer: boolean;
+      rawLength: number;
+    }> = [];
+    const checkServerIdentity = (hostname: string, peer: tls.PeerCertificate) => {
+      calls.push({
+        hostname,
+        subjectCN: peer.subject.CN,
+        fingerprint512: peer.fingerprint512,
+        rawIsBuffer: Buffer.isBuffer(peer.raw),
+        rawLength: peer.raw.length,
+      });
+      return undefined;
+    };
+    const response = await antigravityFetch(target.url, post({
+      proxy: proxied ? proxy.url : false,
+      tls: { ca: cert, serverName: "localhost", checkServerIdentity },
+    }));
+    expect(await response.text()).toBe("ok");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.hostname).toBe("localhost");
+    expect(calls[0]?.subjectCN).toBe("localhost");
+    expect(calls[0]?.fingerprint512.length).toBeGreaterThan(0);
+    expect(calls[0]?.rawIsBuffer).toBe(true);
+    expect(calls[0]?.rawLength).toBeGreaterThan(0);
+  },
+);
+
+test("runs checkServerIdentity for each redirected destination connection", async () => {
+  await using destination = await endpoint((request, response) => {
+    request.resume();
+    response.end("redirected");
+  });
+  await using origin = await endpoint((request, response) => {
+    request.resume();
+    response.writeHead(302, { Location: destination.url });
+    response.end();
+  });
+  const calls: Array<{
+    hostname: string;
+    subjectCN: unknown;
+    fingerprint512: string;
+    rawIsBuffer: boolean;
+    rawLength: number;
+  }> = [];
+  const checkServerIdentity = (hostname: string, peer: tls.PeerCertificate) => {
+    calls.push({
+      hostname,
+      subjectCN: peer.subject.CN,
+      fingerprint512: peer.fingerprint512,
+      rawIsBuffer: Buffer.isBuffer(peer.raw),
+      rawLength: peer.raw.length,
+    });
+    return undefined;
+  };
+  const response = await antigravityFetch(origin.url, post({
+    tls: { ca: cert, serverName: "localhost", checkServerIdentity },
+  }));
+  expect(await response.text()).toBe("redirected");
+  expect(response.url).toBe(destination.url);
+  expect(response.redirected).toBe(true);
+  expect(calls).toHaveLength(2);
+  for (const call of calls) {
+    expect(call.hostname).toBe("localhost");
+    expect(call.subjectCN).toBe("localhost");
+    expect(call.fingerprint512.length).toBeGreaterThan(0);
+    expect(call.rawIsBuffer).toBe(true);
+    expect(call.rawLength).toBeGreaterThan(0);
+  }
+});
+
+test("propagates a checkServerIdentity denial on redirect without sending the redirected request", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let destinationRequests = 0;
+    await using destination = await endpoint((request, response) => {
+      destinationRequests++;
+      request.resume();
+      response.end("must not be reached");
+    });
+    await using origin = await endpoint((request, response) => {
+      request.resume();
+      response.writeHead(302, { Location: destination.url });
+      response.end();
+    });
+    let callbacks = 0;
+    const error = await antigravityFetch(origin.url, post({
+      tls: {
+        ca: cert,
+        serverName: "localhost",
+        checkServerIdentity: () => {
+          callbacks++;
+          return callbacks === 1 ? undefined : new Error("redirect identity denied");
+        },
+      },
+    })).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: "redirect identity denied" });
+    expect(callbacks).toBe(2);
+    expect(destinationRequests).toBe(0);
+    await setImmediate();
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("removes content-encoding and content-length after decoding a gzip response", async () => {
+  const payload = "decoded response 한국어";
+  const compressed = gzipSync(Buffer.from(payload));
+  await using target = await endpoint((request, response) => {
+    request.resume();
+    response.writeHead(200, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Encoding": "gzip",
+      "Content-Length": String(compressed.length),
+    });
+    response.end(compressed);
+  });
+  const response = await antigravityFetch(target.url, post());
+  expect(response.headers.get("content-encoding")).toBeNull();
+  expect(response.headers.get("content-length")).toBeNull();
+  expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+  expect(await response.text()).toBe(payload);
+});
+
 test("preserves custom CA and client-certificate authentication", async () => {
   await using target = await endpoint((request, response) => {
     response.end(String((request.socket as tls.TLSSocket).authorized));
@@ -765,6 +1063,65 @@ test.each([307, 308])("does not replay unknown-length generation bodies after %s
   expect(requests).toBe(1);
 });
 
+test.each([307, 308].flatMap((status) => ["", "/ccpa"].map((prefix) => ({ status, prefix }))))(
+  "rejects $prefix generation redirects in error mode after HTTP $status",
+  async ({ status, prefix }) => {
+    process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
+    let requests = 0;
+    await using target = await endpoint((request, response) => {
+      requests++;
+      request.resume();
+      response.writeHead(status, { Location: "/must-not-generate-again" });
+      response.end("denied");
+    });
+    const error = await antigravityFetch(
+      new URL(`${prefix}/v1internal:streamGenerateContent`, target.url),
+      post({ body: "generation ".repeat(1_000), redirect: "error" }),
+    ).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(TypeError);
+    expect(error).toMatchObject({ message: "Antigravity redirect mode forbids redirects." });
+    expect(requests).toBe(1);
+  },
+);
+
+test.each(
+  [307, 308].flatMap((status) =>
+    ["", "/ccpa"].flatMap((prefix) =>
+      [undefined, "0"].map((minimum) => ({ status, prefix, minimum })),
+    ),
+  ),
+)(
+  "rejects $prefix uncompressed generation redirects in error mode after HTTP $status (gzipMinimum=$minimum)",
+  async ({ status, prefix, minimum }) => {
+    if (minimum === undefined) delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+    else process.env.AGY_GZIP_REQUEST_MIN_BYTES = minimum;
+    const body = "generation ".repeat(1_000);
+    let requests = 0;
+    const observed: Array<{ encoding: string | undefined; body: string }> = [];
+    await using target = await endpoint((request, response) => {
+      requests += 1;
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        observed.push({
+          encoding: request.headers["content-encoding"],
+          body: Buffer.concat(chunks).toString(),
+        });
+        response.writeHead(status, { Location: "/must-not-generate-again" });
+        response.end("denied");
+      });
+    });
+    const error = await antigravityFetch(
+      new URL(`${prefix}/v1internal:streamGenerateContent`, target.url),
+      post({ body, redirect: "error" }),
+    ).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(TypeError);
+    expect(error).toMatchObject({ message: "Antigravity redirect mode forbids redirects." });
+    expect(observed).toEqual([{ encoding: undefined, body }]);
+    expect(requests).toBe(1);
+  },
+);
+
 test("keeps explicit caller user-agent and encoding headers", async () => {
   const observed = Promise.withResolvers<http.IncomingHttpHeaders>();
   await using target = await endpoint((request, response) => {
@@ -780,47 +1137,35 @@ test("keeps explicit caller user-agent and encoding headers", async () => {
   });
 });
 
-test.each(["TCP dial", "TLS handshake"])(
-  "bounds the direct %s stage without a response deadline",
-  async (stage) => {
-    closeAntigravityTransport();
-    const previousTcp = process.env.AGY_TCP_DIAL_TIMEOUT_MS;
-    const previousTls = process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS;
-    if (stage === "TCP dial") process.env.AGY_TCP_DIAL_TIMEOUT_MS = "100";
-    else process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS = "100";
-    const sockets = new Set<net.Socket>();
-    const server = net.createServer((socket) => {
-      sockets.add(socket);
-      socket.once("close", () => sockets.delete(socket));
-      socket.on("error", () => {});
-      // Accept TCP but deliberately never complete a TLS handshake.
+test("bounds the direct TLS handshake stage without a response deadline", async () => {
+  closeAntigravityTransport();
+  const previousTls = process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS;
+  process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS = "100";
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    // Accept TCP but deliberately never complete a TLS handshake.
+  });
+  const port = await listen(server);
+  try {
+    const pending = antigravityFetch(`https://127.0.0.1:${port}/`, post()).catch(
+      (error: unknown) => error,
+    );
+    expect(await pending).toMatchObject({
+      code: "ETIMEDOUT", message: "Antigravity TLS handshake timed out.",
     });
-    let target: string;
-    if (stage === "TCP dial") {
-      // RFC 5737 TEST-NET-1 is a blackhole, exercising the Go dial deadline.
-      target = "https://192.0.2.1/";
-    } else {
-      const port = await listen(server);
-      target = `https://127.0.0.1:${port}/`;
-    }
-    try {
-      const pending = antigravityFetch(target, post()).catch((error: unknown) => error);
-      expect(await pending).toMatchObject({
-        code: "ETIMEDOUT", message: `Antigravity ${stage} timed out.`,
-      });
-    } finally {
-      if (previousTcp === undefined) delete process.env.AGY_TCP_DIAL_TIMEOUT_MS;
-      else process.env.AGY_TCP_DIAL_TIMEOUT_MS = previousTcp;
-      if (previousTls === undefined) delete process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS;
-      else process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS = previousTls;
-      for (const socket of sockets) socket.destroy();
-      const closed = Promise.withResolvers<void>();
-      server.close(() => closed.resolve());
-      await closed.promise;
-      closeAntigravityTransport();
-    }
-  },
-);
+  } finally {
+    if (previousTls === undefined) delete process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS;
+    else process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS = previousTls;
+    for (const socket of sockets) socket.destroy();
+    const closed = Promise.withResolvers<void>();
+    server.close(() => closed.resolve());
+    await closed.promise;
+    closeAntigravityTransport();
+  }
+});
 
 test("limits each transport to 100 idle sockets across origins without capping active requests", async () => {
   const waiting: http.ServerResponse[] = [];

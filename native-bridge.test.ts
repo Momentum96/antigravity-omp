@@ -101,34 +101,64 @@ function extractedProfile(): TlsProfile {
 
 async function captureClientHello(options: BunFetchRequestInit): Promise<Buffer> {
   const captured = Promise.withResolvers<Buffer>();
+  const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
     const chunks: Buffer[] = [];
-    socket.on("data", (chunk) => {
+    const onData = (chunk: Buffer | string): void => {
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
       const buffer = Buffer.concat(chunks);
       if (buffer.length < 5) return;
       const length = buffer.readUInt16BE(3) + 5;
       if (buffer.length < length) return;
+      socket.removeListener("data", onData);
       captured.resolve(buffer.subarray(0, length));
       socket.destroy();
-      server.close();
+      if (server.listening) server.close();
+    };
+    socket.on("data", onData);
+  });
+  let request: Promise<unknown> | undefined;
+  try {
+    const ready = Promise.withResolvers<number>();
+    const onServerError = (error: Error): void => ready.reject(error);
+    server.once("error", onServerError);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") ready.reject(new Error("Missing listener address."));
+      else ready.resolve(address.port);
     });
-    socket.on("error", () => {});
-  });
-  const ready = Promise.withResolvers<number>();
-  server.once("error", ready.reject);
-  server.listen(0, "127.0.0.1", () => {
-    const address = server.address();
-    if (!address || typeof address === "string") ready.reject(new Error("Missing listener address."));
-    else ready.resolve(address.port);
-  });
-  const port = await ready.promise;
-  const request = antigravityFetch(`https://127.0.0.1:${port}/v1internal:streamGenerateContent`, {
-    method: "POST", body: "{}", proxy: false, tls: { rejectUnauthorized: false }, ...options,
-  }).catch((error: unknown) => error);
-  const hello = await captured.promise;
-  expect(await request).toBeInstanceOf(Error);
-  return hello;
+    const port = await ready.promise;
+    server.removeListener("error", onServerError);
+    request = antigravityFetch(`https://127.0.0.1:${port}/v1internal:streamGenerateContent`, {
+      method: "POST", body: "{}", proxy: false, tls: { rejectUnauthorized: false }, ...options,
+    });
+    const earlyFailure = request.then(
+      () => {
+        throw new Error("Request completed before the ClientHello was captured.");
+      },
+      (error: unknown) => {
+        throw error;
+      },
+    );
+    const hello = await Promise.race([captured.promise, earlyFailure]);
+    const outcome = await request.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(outcome).toBeInstanceOf(Error);
+    return hello;
+  } finally {
+    if (server.listening) server.close();
+    server.removeAllListeners();
+    for (const socket of sockets) {
+      socket.removeAllListeners("data");
+      socket.destroy();
+    }
+    sockets.clear();
+  }
 }
 
 function expectClientHello(hello: Buffer, expected: TlsProfile) {
