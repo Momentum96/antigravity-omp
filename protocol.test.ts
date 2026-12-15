@@ -5,17 +5,11 @@ import antigravityExtension from "./index";
 import { nativeAgentRequest, type ProtocolContext } from "./protocol";
 import { envelope, json, nativeWireRequest } from "./wire";
 import { rememberNativeModels } from "./native-models";
+import { antigravityUserAgent } from "./auth";
 import { API_ID, streamAntigravity } from "./stream";
-
-const originalVersion = process.env.PI_AI_ANTIGRAVITY_VERSION;
-const originalCL = process.env.PI_AI_ANTIGRAVITY_CL;
 
 afterEach(() => {
   unregisterOAuthProvider("google-antigravity");
-  if (originalVersion === undefined) delete process.env.PI_AI_ANTIGRAVITY_VERSION;
-  else process.env.PI_AI_ANTIGRAVITY_VERSION = originalVersion;
-  if (originalCL === undefined) delete process.env.PI_AI_ANTIGRAVITY_CL;
-  else process.env.PI_AI_ANTIGRAVITY_CL = originalCL;
 });
 
 test.each([
@@ -408,9 +402,6 @@ test("keeps schema definitions and references named __proto__ on the wire", () =
 });
 
 test("sends the audited native identity and agent envelope on an actual HTTP request", async () => {
-  // Recovered from the official agy 1.5.27 formatter and build metadata.
-  process.env.PI_AI_ANTIGRAVITY_VERSION = "2.26.0";
-  process.env.PI_AI_ANTIGRAVITY_CL = "1005016104";
   let payloadHook: unknown;
   let shutdown: unknown;
   antigravityExtension({
@@ -474,9 +465,7 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
     for await (const event of stream) {
       if (event.type === "error") throw new Error(event.error.errorMessage);
     }
-    expect(headers.get("user-agent")).toBe(
-      "antigravity/cli/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785; auth_method=consumer)",
-    );
+    expect(headers.get("user-agent")).toBe(antigravityUserAgent());
     expect(headers.has("accept")).toBe(false);
     expect(headers.has("anthropic-beta")).toBe(false);
     expect(body).toMatchObject({

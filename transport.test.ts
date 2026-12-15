@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import * as http from "node:http";
 import * as http2 from "node:http2";
@@ -190,7 +190,7 @@ test.each(["record", "Headers"])(
       "Anthropic-Beta": "must-not-leak",
       "X-Ccpa-Test": "retained",
       "User-Agent":
-        "antigravity/hub/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785)",
+        "antigravity/hub/9.9.9 (aidev_client; os_type=darwin; arch=arm64; cl=1234567890)",
     };
     const response = await antigravityFetch(
       target.url,
@@ -203,7 +203,7 @@ test.each(["record", "Headers"])(
     expect(headers.connection).toBeUndefined();
     expect(headers["x-ccpa-test"]).toBe("retained");
     expect(headers["user-agent"]).toBe(
-      "antigravity/cli/1.5.29 (aidev_client; os_type=darwin; arch=arm64; cl=1041714785; auth_method=consumer)",
+      "antigravity/cli/9.9.9 (aidev_client; os_type=darwin; arch=arm64; cl=1234567890; auth_method=consumer)",
     );
     expect(headers["content-length"]).toBeUndefined();
     expect(headers["transfer-encoding"]).toBe("chunked");
@@ -421,6 +421,7 @@ test.each([false, true])(
         expect(await response.json()).toEqual({ accept: null, beta: null, connection: null });
       }
       expect(await proxy.observed).toContain("Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=");
+      expect(await proxy.observed).toContain("User-Agent: Go-http-client/1.1");
       expect(proxy.requests).toHaveLength(1);
       expect(ports.size).toBe(1);
     } finally {
@@ -455,30 +456,36 @@ test("honors provider proxy environment and explicit direct override", async () 
   }
 });
 
-test("negotiates HTTP/1.1 even when the HTTPS target offers HTTP/2", async () => {
-  const sockets = new Set<net.Socket>();
-  const server = http2.createSecureServer({ key, cert, allowHTTP1: true });
-  server.on("connection", (socket) => {
-    sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
-  });
-  server.on("request", (request, response) => {
-    response.end(JSON.stringify({
-      version: request.httpVersion,
-      alpn: (request.socket as tls.TLSSocket).alpnProtocol,
-    }));
-  });
-  const port = await listen(server);
-  try {
-    const response = await antigravityFetch(`https://127.0.0.1:${port}/oauth`, post());
-    expect(await response.json()).toEqual({ version: "1.1", alpn: "http/1.1" });
-  } finally {
-    for (const socket of sockets) socket.destroy();
-    const closed = Promise.withResolvers<void>();
-    server.close(() => closed.resolve());
-    await closed.promise;
-  }
-});
+test.each([false, true])(
+  "negotiates HTTP/%s ALPN according to the request protocol mode",
+  async (useHTTP2) => {
+    const sockets = new Set<net.Socket>();
+    const server = http2.createSecureServer({ key, cert, allowHTTP1: true });
+    server.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+    });
+    server.on("request", (request, response) => {
+      response.end(JSON.stringify({
+        version: request.httpVersion,
+        alpn: (request.socket as tls.TLSSocket).alpnProtocol,
+      }));
+    });
+    const port = await listen(server);
+    try {
+      const options = { ...post(), ...(useHTTP2 ? { http2: true } : {}) } as BunFetchRequestInit & { http2?: boolean };
+      const response = await antigravityFetch(`https://127.0.0.1:${port}/oauth`, options);
+      expect(await response.json()).toEqual(
+        useHTTP2 ? { version: "2.0", alpn: "h2" } : { version: "1.1", alpn: "http/1.1" },
+      );
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      const closed = Promise.withResolvers<void>();
+      server.close(() => closed.resolve());
+      await closed.promise;
+    }
+  },
+);
 
 test.each([false, true].flatMap((streaming) => ["", "/ccpa"].map((prefix) => ({ streaming, prefix }))))(
   "preserves UTF-8 bytes with $prefix stream request framing=$streaming", async ({ streaming, prefix }) => {
@@ -773,45 +780,47 @@ test("keeps explicit caller user-agent and encoding headers", async () => {
   });
 });
 
-test.each(["TCP dial", "TLS handshake"])("bounds the direct %s stage without a response deadline", async (stage) => {
-  const sockets = new Set<net.Socket>();
-  const server = net.createServer((socket) => {
-    sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
-    socket.on("error", () => {});
-    // Accept TCP but deliberately never complete a TLS handshake.
-  });
-  const port = await listen(server);
-  const duration = stage === "TCP dial" ? 30_000 : 10_000;
-  const deadline = Promise.withResolvers<() => void>();
-  const nativeSetTimeout = globalThis.setTimeout;
-  const interceptTimeout = Object.assign((handler: TimerHandler, milliseconds?: number, ...args: unknown[]) => {
-    const timer = Reflect.apply(nativeSetTimeout, globalThis, [handler, milliseconds, ...args]);
-    if (milliseconds === duration && typeof handler === "function")
-      deadline.resolve(() => handler(...args));
-    return timer;
-  }, { __promisify__: nativeSetTimeout.__promisify__ });
-  // Forward every overload unchanged; Bun and Node's merged timer signatures
-  // cannot express this variadic wrapper as one inferred function signature.
-  const timers = spyOn(globalThis, "setTimeout").mockImplementation(interceptTimeout as typeof setTimeout);
-  try {
-    const pending = antigravityFetch(`https://127.0.0.1:${port}`, post())
-      .catch((error: unknown) => error);
-    // Invoke only the captured stage deadline; no wall-clock sleeps or real
-    // thirty-second stalls are required, and normal socket events still run.
-    const expire = await deadline.promise;
-    expire();
-    expect(await pending).toMatchObject({
-      code: "ETIMEDOUT", message: `Antigravity ${stage} timed out.`,
+test.each(["TCP dial", "TLS handshake"])(
+  "bounds the direct %s stage without a response deadline",
+  async (stage) => {
+    closeAntigravityTransport();
+    const previousTcp = process.env.AGY_TCP_DIAL_TIMEOUT_MS;
+    const previousTls = process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS;
+    if (stage === "TCP dial") process.env.AGY_TCP_DIAL_TIMEOUT_MS = "100";
+    else process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS = "100";
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      // Accept TCP but deliberately never complete a TLS handshake.
     });
-  } finally {
-    timers.mockRestore();
-    for (const socket of sockets) socket.destroy();
-    const closed = Promise.withResolvers<void>();
-    server.close(() => closed.resolve());
-    await closed.promise;
-  }
-});
+    let target: string;
+    if (stage === "TCP dial") {
+      // RFC 5737 TEST-NET-1 is a blackhole, exercising the Go dial deadline.
+      target = "https://192.0.2.1/";
+    } else {
+      const port = await listen(server);
+      target = `https://127.0.0.1:${port}/`;
+    }
+    try {
+      const pending = antigravityFetch(target, post()).catch((error: unknown) => error);
+      expect(await pending).toMatchObject({
+        code: "ETIMEDOUT", message: `Antigravity ${stage} timed out.`,
+      });
+    } finally {
+      if (previousTcp === undefined) delete process.env.AGY_TCP_DIAL_TIMEOUT_MS;
+      else process.env.AGY_TCP_DIAL_TIMEOUT_MS = previousTcp;
+      if (previousTls === undefined) delete process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS;
+      else process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS = previousTls;
+      for (const socket of sockets) socket.destroy();
+      const closed = Promise.withResolvers<void>();
+      server.close(() => closed.resolve());
+      await closed.promise;
+      closeAntigravityTransport();
+    }
+  },
+);
 
 test("limits each transport to 100 idle sockets across origins without capping active requests", async () => {
   const waiting: http.ServerResponse[] = [];

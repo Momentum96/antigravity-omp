@@ -1,14 +1,64 @@
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
-import { connectProxiedSocket, getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
-import * as http from "node:http";
-import * as https from "node:https";
-import * as net from "node:net";
-import { Readable, pipeline } from "node:stream";
 import type * as tls from "node:tls";
-import { promisify } from "node:util";
-import { createGunzip, gzip as gzipCallback } from "node:zlib";
+import { ensureNativeBridgePort, shutdownNativeBridge } from "./native-bridge";
 
-const gzip = promisify(gzipCallback);
+type BridgeFetchInit = BunFetchRequestInit & { http2?: boolean };
+
+interface BridgeErrorMeta {
+  kind?: string;
+  message?: string;
+  code?: string;
+}
+
+interface BridgeTlsSpec {
+  ca?: string[];
+  cert?: string;
+  key?: string;
+  passphrase?: string;
+  rejectUnauthorized?: boolean;
+  serverName?: string;
+  skipHostname?: boolean;
+}
+
+interface BridgeResponseMeta {
+  status: number;
+  headers?: Array<[string, string]>;
+  url?: string;
+  redirected?: boolean;
+  error?: BridgeErrorMeta;
+}
+
+interface BridgePreflightResult {
+  ok?: boolean;
+  peer?: {
+    raw: string;
+    subject: string;
+    issuer: string;
+    subjectAltName: string;
+    validFrom: string;
+    validTo: string;
+    serialNumber: string;
+    fingerprint: string;
+    fingerprint256: string;
+  };
+  error?: BridgeErrorMeta;
+}
+
+interface ProxyEnvSnapshot {
+  provider: string;
+  providerGeneral: string;
+  https: string;
+  httpsLower: string;
+  http: string;
+  httpLower: string;
+  all: string;
+  allLower: string;
+  noProxy: string;
+  noProxyLower: string;
+}
+
+const bridgeFetch = globalThis.fetch.bind(globalThis);
+let transportLifetime = new AbortController();
 
 async function pem(
   value: Bun.TLSOptions["ca"],
@@ -26,97 +76,66 @@ async function pem(
   );
 }
 
-const agents = new Map<http.Agent, Map<net.Socket, NodeJS.Timeout>>();
-const secureAgents = new Map<
-  string,
-  Map<tls.ConnectionOptions["checkServerIdentity"], https.Agent>
->();
-const pendingTunnels = new Set<AbortController>();
-const gzipUnsupportedHosts = new Set<string>();
-let plainAgent: http.Agent | undefined;
-let transportLifetime = new AbortController();
-
-function connectionDeadlines(socket: net.Socket, secure: boolean): void {
-  let timer: NodeJS.Timeout | undefined;
-  const cleanup = (): void => {
-    clearTimeout(timer);
-    socket.off("connect", connected);
-    socket.off("secureConnect", cleanup);
-    socket.off("error", cleanup);
-    socket.off("close", cleanup);
-  };
-  const expire = (stage: string): void => {
-    cleanup();
-    socket.destroy(Object.assign(new Error(`Antigravity ${stage} timed out.`), { code: "ETIMEDOUT" }));
-  };
-  const connected = (): void => {
-    clearTimeout(timer);
-    if (secure) {
-      timer = setTimeout(() => expire("TLS handshake"), 10_000);
-      timer.unref();
-    } else cleanup();
-  };
-  socket.once("error", cleanup);
-  socket.once("close", cleanup);
-  if (secure) socket.once("secureConnect", cleanup);
-  if (socket.connecting) {
-    timer = setTimeout(() => expire("TCP dial"), 30_000);
-    timer.unref();
-    socket.once("connect", connected);
-  } else connected();
+async function pemList(value: Bun.TLSOptions["ca"]): Promise<string[] | undefined> {
+  const normalized = await pem(value);
+  if (normalized === undefined) return undefined;
+  const list = Array.isArray(normalized) ? normalized : [normalized];
+  return list.map((entry) => (typeof entry === "string" ? entry : Buffer.from(entry).toString("utf8")));
 }
 
-function retainAgent<T extends http.Agent>(agent: T): T {
-  const idleSockets = new Map<net.Socket, NodeJS.Timeout>();
-  const tracked = new WeakSet<net.Socket>();
-  const clearIdle = (socket: net.Socket): void => {
-    clearTimeout(idleSockets.get(socket));
-    idleSockets.delete(socket);
+function proxyEnvSnapshot(): ProxyEnvSnapshot {
+  return {
+    provider: process.env.PI_PROXY_GOOGLE_ANTIGRAVITY ?? "",
+    providerGeneral: process.env.PI_PROXY ?? "",
+    https: process.env.HTTPS_PROXY ?? "",
+    httpsLower: process.env.https_proxy ?? "",
+    http: process.env.HTTP_PROXY ?? "",
+    httpLower: process.env.http_proxy ?? "",
+    all: process.env.ALL_PROXY ?? "",
+    allLower: process.env.all_proxy ?? "",
+    noProxy: process.env.NO_PROXY ?? "",
+    noProxyLower: process.env.no_proxy ?? "",
   };
-  const create = agent.createConnection.bind(agent);
-  agent.createConnection = function (options, callback) {
-    const socket = create(options, callback);
-    if (socket instanceof net.Socket) connectionDeadlines(socket, this instanceof https.Agent);
-    return socket;
-  };
-  // Only free sockets expire. A timeout on the Agent itself would also limit SSE.
-  agent.on("free", (socket: net.Socket) => {
-    // Agent's own free listener may immediately assign this socket to a queued
-    // request. Never arm an idle timer on that now-active connection.
-    let free = false;
-    for (const name in agent.freeSockets) {
-      if (agent.freeSockets[name]?.includes(socket)) {
-        free = true;
-        break;
-      }
-    }
-    if (!free) return;
-    clearIdle(socket);
-    const timer = setTimeout(() => {
-      clearIdle(socket);
-      socket.destroy();
-    }, 90_000);
-    timer.unref();
-    idleSockets.set(socket, timer);
-    if (idleSockets.size > 100) {
-      const oldest = idleSockets.keys().next().value;
-      if (oldest) {
-        clearIdle(oldest);
-        oldest.destroy();
-      }
-    }
-    if (!tracked.has(socket)) {
-      tracked.add(socket);
-      socket.once("close", () => clearIdle(socket));
-    }
-  });
-  const reuse = agent.reuseSocket.bind(agent);
-  agent.reuseSocket = function (socket, request) {
-    clearIdle(socket as net.Socket);
-    reuse(socket, request);
-  };
-  agents.set(agent, idleSockets);
-  return agent;
+}
+
+function makeBridgeError(meta: BridgeErrorMeta | undefined): Error {
+  const message = meta?.message ?? "Antigravity request failed.";
+  const error = meta?.kind === "type" ? new TypeError(message) : new Error(message);
+  if (meta?.code) Object.assign(error, { code: meta.code });
+  return error;
+}
+
+function peerCertificate(peer: NonNullable<BridgePreflightResult["peer"]>): tls.PeerCertificate {
+  return {
+    raw: Buffer.from(peer.raw, "base64"),
+    subject: { CN: peer.subject },
+    issuer: { CN: peer.issuer },
+    subjectaltname: peer.subjectAltName,
+    valid_from: peer.validFrom,
+    valid_to: peer.validTo,
+    serialNumber: peer.serialNumber,
+    fingerprint: peer.fingerprint,
+    fingerprint256: peer.fingerprint256,
+  } as tls.PeerCertificate;
+}
+
+async function postBridge(
+  port: number,
+  path: string,
+  payload: unknown,
+  signal: AbortSignal,
+): Promise<Response> {
+  try {
+    return await bridgeFetch(`http://127.0.0.1:${port}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } catch (error) {
+    if (signal.aborted) throw signal.reason ?? error;
+    throw error;
+  }
 }
 
 /** CCPA operations can follow a configured endpoint base path. */
@@ -132,92 +151,38 @@ export function getAntigravityTransportSignal(): AbortSignal {
   return transportLifetime.signal;
 }
 
-/** Cancels pending work and releases pooled connections at final extension shutdown. */
+/** Cancels pending work and stops the Go sidecar at final extension shutdown. */
 export function closeAntigravityTransport(): void {
   transportLifetime.abort();
   transportLifetime = new AbortController();
-  for (const controller of pendingTunnels) controller.abort();
-  for (const [agent, idleSockets] of agents) {
-    for (const timer of idleSockets.values()) clearTimeout(timer);
-    idleSockets.clear();
-    agent.destroy();
-  }
-  agents.clear();
-  secureAgents.clear();
-  gzipUnsupportedHosts.clear();
-  plainAgent = undefined;
+  shutdownNativeBridge();
 }
 
-function transportAgent(
-  url: URL,
-  proxy: string | undefined,
-  tlsOptions: tls.ConnectionOptions,
-): http.Agent {
-  if (url.protocol === "http:")
-    return (plainAgent ??= retainAgent(new http.Agent({
-      keepAlive: true, keepAliveMsecs: 30_000, maxFreeSockets: 100,
-    })));
-  const key = proxy ?? "";
-  let profiles = secureAgents.get(key);
-  if (!profiles) secureAgents.set(key, (profiles = new Map()));
-  let agent = profiles.get(tlsOptions.checkServerIdentity);
-  if (agent) return agent;
-  agent = retainAgent(
-    new https.Agent({
-      keepAlive: true, keepAliveMsecs: 30_000, maxFreeSockets: 100, maxCachedSessions: 0,
-    }),
-  );
-  if (proxy) {
-    agent.createConnection = (connectionOptions, callback) => {
-      const options = connectionOptions as tls.ConnectionOptions & {
-        hostname?: string;
-        host: string;
-        port: number;
-        antigravitySignal?: AbortSignal;
-      };
-      const controller = new AbortController();
-      pendingTunnels.add(controller);
-      const signal = options.antigravitySignal
-        ? AbortSignal.any([controller.signal, options.antigravitySignal])
-        : controller.signal;
-      const target = new URL("https://localhost");
-      target.hostname = options.hostname ?? options.host;
-      target.port = String(options.port);
-      void connectProxiedSocket(proxy, target.href, { signal, tls: options }).then(
-        (socket) => {
-          pendingTunnels.delete(controller);
-          // Cancellation may race with the async CONNECT/TLS completion. Never hand
-          // an already-aborted request an otherwise orphaned live tunnel.
-          if (signal.aborted) {
-            socket.destroy();
-            callback?.(new DOMException("The operation was aborted.", "AbortError"), undefined!);
-          } else callback?.(null, socket);
-        },
-        (error: Error) => {
-          pendingTunnels.delete(controller);
-          callback?.(error, undefined!);
-        },
-      );
-      return undefined;
-    };
-  }
-  profiles.set(tlsOptions.checkServerIdentity, agent);
-  return agent;
-}
-
-async function requestOnce(
-  url: URL,
-  options: BunFetchRequestInit,
-  method: string,
-  requestBody: string | Buffer | undefined,
-  headers: Headers,
-  tlsOptions: tls.ConnectionOptions,
-): Promise<Response> {
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new TypeError("Antigravity transport requires HTTP or HTTPS.");
+/** Native Go HTTP/1.1 transport; OMP-level input validation and result wrapping only. */
+export const antigravityFetch: FetchImpl = async (input, init) => {
+  if (input instanceof Request)
+    throw new TypeError("Antigravity transport requires a string or URL.");
+  const url = new URL(input);
+  const options: BunFetchRequestInit = {
+    ...init,
+    signal: init?.signal
+      ? AbortSignal.any([init.signal, transportLifetime.signal])
+      : transportLifetime.signal,
+  };
+  const signal = options.signal ?? transportLifetime.signal;
+  const http2 = (init as BridgeFetchInit | undefined)?.http2 === true;
+  const method = options.method ?? "GET";
+  if (
+    (method !== "POST" || typeof options.body !== "string") &&
+    (method !== "GET" || options.body !== undefined)
+  ) {
+    throw new TypeError("Antigravity transport requires a string POST body or a bodyless GET.");
   }
   if (options.unix || options.session)
     throw new TypeError("Unix sockets and fetch sessions are unsupported.");
+  if (url.protocol !== "https:" && url.protocol !== "http:")
+    throw new TypeError("Antigravity transport requires HTTP or HTTPS.");
+
   const explicitProxy = options.proxy;
   if (
     explicitProxy !== undefined &&
@@ -228,307 +193,123 @@ async function requestOnce(
     throw new TypeError("Antigravity transport requires a proxy URL or false.");
   }
   if (explicitProxy === "") throw new TypeError("Use false to explicitly disable the proxy.");
-  const proxy =
-    explicitProxy === false
-      ? undefined
-      : explicitProxy === undefined
-        ? getProxyForUrl("google-antigravity", url)
-        : explicitProxy.toString();
-  if (proxy && !["http:", "https:"].includes(new URL(proxy).protocol)) {
-    throw new TypeError("Antigravity transport supports HTTP and HTTPS CONNECT proxies.");
-  }
-  if (proxy && url.protocol === "http:")
-    throw new TypeError("Plain HTTP is supported only without a proxy.");
-  // The agent stream uses an unknown-length Go reader. Ordinary CCPA and
-  // OAuth requests have a known length; GET requests carry no body.
-  if (method === "GET") headers.delete("content-length");
-  else if (ccpaOperation(url) === "/v1internal:streamGenerateContent" && !Buffer.isBuffer(requestBody)) {
-    headers.delete("content-length");
-    headers.set("transfer-encoding", "chunked");
-  } else {
-    headers.delete("transfer-encoding");
-    if (!headers.has("content-length"))
-      headers.set("content-length", String(Buffer.byteLength(requestBody ?? "")));
-  }
-  if (method === "GET") headers.delete("transfer-encoding");
-  const signal = options.signal ?? undefined;
-  signal?.throwIfAborted();
-  const result = Promise.withResolvers<Response>();
-  let request: http.ClientRequest | undefined;
-  let body: Readable | undefined;
-  let settled = false;
-  let finished = false;
-  const cleanup = (): void => {
-    if (finished) return;
-    finished = true;
-    signal?.removeEventListener("abort", abort);
-  };
-  const fail = (error: Error): void => {
-    if (!settled) {
-      settled = true;
-      result.reject(error);
-    }
-    body?.destroy(error);
-    request?.destroy(error);
-    cleanup();
-  };
-  const abort = (): void =>
-    fail(
-      signal?.reason instanceof Error
-        ? signal.reason
-        : new DOMException("The operation was aborted.", "AbortError"),
-    );
-  const receive = (source: Readable, status: number, responseHeaders: Headers): void => {
-    if (settled) {
-      source.destroy();
-      return;
-    }
-    body = source;
-    source.once("error", fail);
-    source.once("close", () => {
-      if (!source.readableEnded)
-        fail(new TypeError("Antigravity response closed before completion."));
-    });
-    const decoded =
-      responseHeaders.get("content-encoding")?.toLowerCase() === "gzip"
-        ? pipeline(source, createGunzip(), (error) => {
-            if (error) fail(error);
-          })
-        : source;
-    decoded.once("end", cleanup);
-    const reader = Readable.toWeb(decoded).getReader();
-    const webBody = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        try {
-          const chunk = await reader.read();
-          if (chunk.done) controller.close();
-          else controller.enqueue(chunk.value);
-        } catch (error) {
-          controller.error(error instanceof Error ? error : new TypeError(String(error)));
-        }
-      },
-      async cancel(reason) {
-        try {
-          await reader.cancel(reason);
-        } finally {
-          request?.destroy();
-          cleanup();
-        }
-      },
-    });
+  let proxyMode: "default" | "direct" | "url" = "default";
+  let proxyUrl = "";
+  if (explicitProxy === false) proxyMode = "direct";
+  else if (explicitProxy !== undefined) {
+    proxyUrl = explicitProxy.toString();
+    let parsed: URL;
     try {
-      const response = new Response(status === 204 || status === 304 ? null : webBody, {
-        status,
-        headers: responseHeaders,
-      });
-      Object.defineProperty(response, "url", { value: url.href });
-      settled = true;
-      result.resolve(response);
-    } catch (error) {
-      fail(error instanceof Error ? error : new TypeError(String(error)));
+      parsed = new URL(proxyUrl);
+    } catch {
+      throw new TypeError("Antigravity transport supports HTTP and HTTPS CONNECT proxies.");
     }
-  };
-  try {
-    signal?.addEventListener("abort", abort, { once: true });
-    const wireHeaders: http.OutgoingHttpHeaders = {
-      Host: url.host,
-      "User-Agent": headers.get("user-agent") ?? "Go-http-client/1.1",
-    };
-    const contentLength = headers.get("content-length");
-    if (contentLength !== null) wireHeaders["Content-Length"] = contentLength;
-    const transferEncoding = headers.get("transfer-encoding");
-    if (transferEncoding !== null) wireHeaders["Transfer-Encoding"] = transferEncoding;
-    for (const [name, value] of headers) {
-      if (["host", "user-agent", "content-length", "transfer-encoding", "accept-encoding"].includes(name)) continue;
-      wireHeaders[name.replace(/(^|-)[a-z]/g, (part) => part.toUpperCase())] = value;
-    }
-    const encoding = headers.get("accept-encoding");
-    if (encoding !== null) wireHeaders["Accept-Encoding"] = encoding;
-    const requestOptions: https.RequestOptions & { antigravitySignal?: AbortSignal } = {
-      ...tlsOptions,
-      method,
-      headers: wireHeaders,
-      setDefaultHeaders: false,
-      setHost: false,
-      agent: transportAgent(url, proxy, tlsOptions),
-      ...(signal ? { antigravitySignal: signal } : {}),
-    };
-    request = (url.protocol === "https:" ? https.request : http.request)(
-        url,
-        requestOptions,
-        (message) => {
-          const responseHeaders = new Headers();
-          for (let index = 0; index < message.rawHeaders.length; index += 2) {
-            const name = message.rawHeaders[index];
-            const value = message.rawHeaders[index + 1];
-            if (name !== undefined && value !== undefined) responseHeaders.append(name, value);
-          }
-          receive(message, message.statusCode ?? 0, responseHeaders);
-        },
-    );
-    request.on("error", fail);
-    request.once("close", () => {
-      if (!settled) fail(new TypeError("Antigravity request closed before response headers."));
-    });
-    if (signal?.aborted) abort();
-    else {
-      // end(body) lets Node infer Content-Length, unlike Go's unknown-length
-      // stream reader. Writing separately preserves chunked request framing.
-      if (requestBody !== undefined) request.write(requestBody);
-      request.end();
-    }
-  } catch (error) {
-    fail(error instanceof Error ? error : new TypeError(String(error)));
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+      throw new TypeError("Antigravity transport supports HTTP and HTTPS CONNECT proxies.");
+    proxyMode = "url";
   }
-  return result.promise;
-}
 
-/** Native HTTP/1.1 CCPA/OAuth transport; deliberately never delegates to Bun fetch. */
-export const antigravityFetch: FetchImpl = async (input, init) => {
-  if (input instanceof Request)
-    throw new TypeError("Antigravity transport requires a string or URL.");
-  let url = new URL(input);
-  const options: BunFetchRequestInit = {
-    ...init,
-    signal: init?.signal
-      ? AbortSignal.any([init.signal, transportLifetime.signal])
-      : transportLifetime.signal,
-  };
-  let method = options.method ?? "GET";
-  if (
-    (method !== "POST" || typeof options.body !== "string") &&
-    (method !== "GET" || options.body !== undefined)
-  ) {
-    throw new TypeError("Antigravity transport requires a string POST body or a bodyless GET.");
-  }
-  let requestBody: string | Buffer | undefined =
-    typeof options.body === "string" ? options.body : undefined;
-  const headers = new Headers(options.headers);
-  const explicitReferer = headers.get("referer");
-  for (const name of [
-    "accept", "anthropic-beta", "connection", "keep-alive", "proxy-connection",
-    "transfer-encoding", "upgrade", "host",
-  ]) headers.delete(name);
-  if (!headers.has("accept-encoding")) headers.set("accept-encoding", "gzip");
-  const userAgent = headers.get("user-agent");
-  if (userAgent?.startsWith("antigravity/hub/")) {
-    headers.set("user-agent", userAgent.replace("antigravity/hub/", "antigravity/cli/")
-      .replace(/\)$/, "; auth_method=consumer)"));
-  } else if (!userAgent) headers.set("user-agent", "Go-http-client/1.1");
-  options.signal?.throwIfAborted();
-  const uncompressedBody = requestBody;
-  let compressed = false;
-  const gzipMinBytes = process.env.AGY_GZIP_REQUEST_MIN_BYTES;
-  const minimum = gzipMinBytes && /^\+?\d+$/.test(gzipMinBytes) ? Number(gzipMinBytes) : 0;
-  if (
-    method === "POST" &&
-    ccpaOperation(url) === "/v1internal:streamGenerateContent" &&
-    uncompressedBody !== undefined &&
-    !headers.has("content-encoding") &&
-    !gzipUnsupportedHosts.has(url.host) &&
-    minimum > 0
-  ) {
-    const size = Buffer.byteLength(uncompressedBody);
-    if (size >= minimum && size <= 128 * 1024 * 1024) {
-      const encoded = await gzip(uncompressedBody);
-      options.signal?.throwIfAborted();
-      if (encoded.length <= size - Math.max(1, Math.floor(size / 16))) {
-        requestBody = encoded;
-        compressed = true;
-        headers.set("content-encoding", "gzip");
-        headers.set("content-length", String(encoded.length));
-      }
-    }
-  }
-  const tlsOptions: tls.ConnectionOptions = {
-    ALPNProtocols: ["http/1.1"],
+  const headers: Array<[string, string]> = [];
+  new Headers(options.headers).forEach((value, name) => {
+    headers.push([name, value]);
+  });
+  const bodyBase64 = typeof options.body === "string"
+    ? Buffer.from(options.body, "utf8").toString("base64")
+    : undefined;
+  signal.throwIfAborted();
+
+  const ca = await pemList(options.tls?.ca);
+  const cert = await pemList(options.tls?.cert);
+  const key = await pemList(options.tls?.key);
+  const serverName = options.tls?.serverName ?? options.tls?.servername;
+  const checkServerIdentity = options.tls?.checkServerIdentity;
+  const tlsSpec: BridgeTlsSpec = {
+    ...(ca ? { ca } : {}),
+    ...(cert ? { cert: cert.join("\n") } : {}),
+    ...(key ? { key: key.join("\n") } : {}),
+    ...(options.tls?.passphrase !== undefined ? { passphrase: options.tls.passphrase } : {}),
     ...(options.tls?.rejectUnauthorized !== undefined
-      ? { rejectUnauthorized: options.tls.rejectUnauthorized } : {}),
-    ...(options.tls?.checkServerIdentity
-      ? { checkServerIdentity: options.tls.checkServerIdentity } : {}),
-    ...(options.tls?.serverName || options.tls?.servername
-      ? { servername: options.tls.serverName ?? options.tls.servername } : {}),
+      ? { rejectUnauthorized: options.tls.rejectUnauthorized }
+      : {}),
+    ...(serverName ? { serverName } : {}),
+    ...(checkServerIdentity ? { skipHostname: true } : {}),
   };
-  const ca = await pem(options.tls?.ca);
-  const cert = await pem(options.tls?.cert);
-  const key = await pem(options.tls?.key);
-  if (ca !== undefined) tlsOptions.ca = ca;
-  if (cert !== undefined) tlsOptions.cert = cert;
-  if (key !== undefined) tlsOptions.key = key;
-  if (options.tls?.passphrase !== undefined) tlsOptions.passphrase = options.tls.passphrase;
-  for (let redirects = 0; ; redirects++) {
-    let response = await requestOnce(url, options, method, requestBody, new Headers(headers), tlsOptions);
-    if (compressed && response.status === 415) {
-      await response.body?.cancel();
-      gzipUnsupportedHosts.add(url.host);
-      compressed = false;
-      requestBody = uncompressedBody;
-      headers.delete("content-encoding");
-      headers.delete("content-length");
-      response = await requestOnce(url, options, method, requestBody, new Headers(headers), tlsOptions);
+  const proxyEnv = proxyEnvSnapshot();
+  const proxyInsecure = process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0";
+  const port = await ensureNativeBridgePort();
+  signal.throwIfAborted();
+  if (!port) throw new Error("Antigravity Go transport is unavailable.");
+
+  if (checkServerIdentity) {
+    const preflight = await postBridge(
+      port,
+      "/preflight",
+      {
+        url: url.href,
+        proxyMode,
+        ...(proxyMode === "url" ? { proxyUrl } : {}),
+        proxyEnv,
+        tls: tlsSpec,
+        proxyInsecure,
+        ...(http2 ? { http2: true } : {}),
+      },
+      signal,
+    ).then((response) => response.json() as Promise<BridgePreflightResult>);
+    if (!preflight.ok) throw makeBridgeError(preflight.error);
+    const hostname = serverName ?? url.hostname.replace(/^\[|\]$/g, "");
+    if (preflight.peer) {
+      const result = checkServerIdentity(hostname, peerCertificate(preflight.peer));
+      if (result instanceof Error) throw result;
     }
-    const location = response.headers.get("location");
-    const unknownLengthReplay = method === "POST" &&
-      ccpaOperation(url) === "/v1internal:streamGenerateContent" && [307, 308].includes(response.status);
-    // Native io.NopCloser hides bytes.Reader from Go's GetBody detection.
-    // A redirect must not silently issue another potentially charged generation.
-    if (![301, 302, 303, 307, 308].includes(response.status) || !location ||
-      options.redirect === "manual" || (unknownLengthReplay && options.redirect !== "error")) {
-      Object.defineProperty(response, "redirected", { value: redirects > 0 });
-      return response;
-    }
-    if (options.redirect === "error" || redirects === 9) {
-      await response.body?.cancel();
-      throw new TypeError(options.redirect === "error"
-        ? "Antigravity redirect mode forbids redirects." : "Antigravity stopped after 10 redirects.");
-    }
-    let next: URL;
-    try {
-      next = new URL(location, url);
-      if (next.protocol !== "https:" && next.protocol !== "http:")
-        throw new TypeError("Antigravity redirects require HTTP or HTTPS.");
-    } catch (error) {
-      await response.body?.cancel();
-      throw error;
-    }
-    // Go permits sensitive headers only to the same host or a subdomain. Once
-    // stripped they stay stripped, including a subsequent redirect back home.
-    if (next.hostname !== url.hostname &&
-      (net.isIP(url.hostname.replace(/^\[|\]$/g, "")) || !next.hostname.endsWith(`.${url.hostname}`))) {
-      for (const name of ["authorization", "www-authenticate", "cookie", "cookie2"])
-        headers.delete(name);
-    }
-    if (url.protocol === "https:" && next.protocol === "http:") headers.delete("referer");
-    else if (!explicitReferer) {
-      const referer = new URL(url);
-      referer.username = "";
-      referer.password = "";
-      referer.hash = "";
-      headers.set("referer", referer.href);
-    }
-    if ([301, 302, 303].includes(response.status) && method === "POST") {
-      method = "GET";
-      requestBody = undefined;
-      if (compressed) headers.delete("content-encoding");
-      compressed = false;
-      headers.delete("content-length");
-    }
-    // Bound redirect-body draining as Go does, retaining small responses for
-    // connection reuse without buffering arbitrarily large redirect bodies.
-    const reader = response.body?.getReader();
-    if (reader) {
-      try {
-        let drained = 0;
-        while (drained <= 2048) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          drained += chunk.value.byteLength;
-        }
-      } finally {
-        await reader.cancel();
-        reader.releaseLock();
-      }
-    }
-    url = next;
   }
+
+  const local = await postBridge(
+    port,
+    "/execute",
+    {
+      url: url.href,
+      method,
+      headers,
+      ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
+      proxyMode,
+      ...(proxyMode === "url" ? { proxyUrl } : {}),
+      proxyEnv,
+      tls: tlsSpec,
+      ...(typeof options.redirect === "string" ? { redirect: options.redirect } : {}),
+      proxyInsecure,
+      ...(http2 ? { http2: true } : {}),
+      gzipMinimum: process.env.AGY_GZIP_REQUEST_MIN_BYTES ?? "",
+      tcpDialTimeoutMs: process.env.AGY_TCP_DIAL_TIMEOUT_MS ?? "",
+      tlsHandshakeTimeoutMs: process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS ?? "",
+    },
+    signal,
+  );
+  const encoded = local.headers.get("x-agy-meta");
+  if (!encoded) {
+    await local.body?.cancel();
+    throw new Error("Antigravity Go bridge returned no response metadata.");
+  }
+  let meta: BridgeResponseMeta;
+  try {
+    meta = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as BridgeResponseMeta;
+  } catch {
+    await local.body?.cancel();
+    throw new Error("Antigravity Go bridge returned invalid response metadata.");
+  }
+  if (meta.error) {
+    await local.body?.cancel();
+    throw makeBridgeError(meta.error);
+  }
+  const responseHeaders = new Headers();
+  for (const [name, value] of meta.headers ?? []) responseHeaders.append(name, value);
+  let response: Response;
+  if (meta.status === 204 || meta.status === 304) {
+    await local.body?.cancel();
+    response = new Response(null, { status: meta.status, headers: responseHeaders });
+  } else {
+    response = new Response(local.body, { status: meta.status, headers: responseHeaders });
+  }
+  Object.defineProperty(response, "url", { value: meta.url ?? url.href });
+  Object.defineProperty(response, "redirected", { value: meta.redirected === true });
+  return response;
 };

@@ -1620,3 +1620,108 @@ test.each([true, false])("keeps literal read history regardless of whether the f
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test.each([
+  {
+    host: "grep",
+    native: "grep_search",
+    nativeArgs: { SearchPath: ".", Query: "needle", MatchPerLine: true, IsRegex: false },
+    expectedArgs: (cwd: string) => ({ path: cwd, pattern: "needle" }),
+  },
+  {
+    host: "glob",
+    native: "find_by_name",
+    nativeArgs: { SearchDirectory: ".", Pattern: "*.txt" },
+    expectedArgs: (cwd: string) => ({
+      path: join(cwd, "**", "*.[tT][xX][tT]"),
+      limit: 50,
+      gitignore: true,
+      hidden: false,
+    }),
+  },
+])("routes explicit $host choice through native $native and restores its tool call", async ({
+  host, native, nativeArgs, expectedArgs,
+}) => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "agy-choice-")));
+  try {
+    const { body, result } = await capture(
+      {
+        tools: [{ name: host, description: `Host ${host}`, parameters: { type: "object" } }],
+        messages: [{ role: "user", content: "Search", timestamp: 0 }],
+      },
+      { cwd, toolChoice: { type: "function", name: host } },
+      {},
+      "gemini-3.8-flash",
+      sse([{ functionCall: { id: "choice/search", name: native, args: nativeArgs } }]),
+    );
+    expect(body).toMatchObject({
+      request: {
+        tools: [
+          { functionDeclarations: [{ name: native }] },
+          { functionDeclarations: [{ name: host }] },
+        ],
+        toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [native, host] } },
+      },
+    });
+    expect(result.content).toEqual([{
+      type: "toolCall",
+      id: "choice/search",
+      name: host,
+      arguments: expectedArgs(cwd),
+    }]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("replays paired host write history as native write_file", async () => {
+  const { body, result } = await capture({
+    tools: [{
+      name: "write",
+      description: "Write local files",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" }, content: { type: "string" } },
+        required: ["path", "content"],
+      },
+    }],
+    messages: [
+      assistant([{ type: "toolCall", id: "write/one", name: "write", arguments: { path: "notes.txt", content: "hello" } }]),
+      {
+        role: "toolResult",
+        toolCallId: "write/one",
+        toolName: "write",
+        content: [{ type: "text", text: "written" }],
+        isError: false,
+        timestamp: 0,
+      },
+    ],
+  });
+  expect(result.stopReason).toBe("stop");
+  expect(body).toMatchObject({
+    request: {
+      tools: [
+        { functionDeclarations: [{ name: "write_file" }] },
+        { functionDeclarations: [{ name: "write" }] },
+      ],
+      contents: [
+        {
+          role: "model",
+          parts: [{ functionCall: {
+            id: "write/one",
+            name: "write_file",
+            args: { Path: "notes.txt", Content: "hello", Overwrite: true },
+          } }],
+        },
+        {
+          role: "model",
+          parts: [{ functionResponse: {
+            id: "write/one",
+            name: "write_file",
+            response: { output: "written" },
+          } }],
+        },
+      ],
+    },
+  });
+});

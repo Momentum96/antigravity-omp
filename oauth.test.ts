@@ -134,6 +134,7 @@ test("projects a fake browser grant and preserves its account routing through re
       calls.push(url.pathname);
       const headers = new Headers(init?.headers);
       if (url.href === "https://oauth2.googleapis.com/token") {
+        expect(headers.get("user-agent")).toBe("Go-http-client/1.1");
         if (typeof init?.body !== "string") throw new Error("Expected a form-encoded string");
         const form = new URLSearchParams(init.body);
         expect(form.get("grant_type")).toBe("authorization_code");
@@ -145,6 +146,7 @@ test("projects a fake browser grant and preserves its account routing through re
       }
       expect(headers.get("authorization")).toBe("Bearer fake-access");
       if (url.href === "https://www.googleapis.com/oauth2/v2/userinfo") {
+        expect(headers.get("user-agent")).toBe("Go-http-client/2.0");
         return Response.json({ email: "fake@example.invalid" });
       }
       if (url.href === `${CCPA_ENDPOINT}/v1internal:loadCodeAssist`) {
@@ -170,6 +172,7 @@ test("projects a fake browser grant and preserves its account routing through re
   globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input);
     expect(url.href).toBe("https://oauth2.googleapis.com/token");
+    expect(new Headers(init?.headers).get("user-agent")).toBe("Go-http-client/1.1");
     if (typeof init?.body !== "string") throw new Error("Expected a form-encoded string");
     const form = new URLSearchParams(init.body);
     expect(form.get("grant_type")).toBe("refresh_token");

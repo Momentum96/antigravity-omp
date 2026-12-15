@@ -7,7 +7,8 @@
     "check": "tsc --noEmit",
     "test": "bun test",
     "lint": "oxlint --type-aware --deny-warnings",
-    "format": "oxfmt"
+    "format": "oxfmt",
+    "build:go": "bun build-native-http.ts"
   },
   "dependencies": {
     "@oh-my-pi/pi-ai": "latest",

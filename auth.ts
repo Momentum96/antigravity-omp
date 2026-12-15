@@ -6,6 +6,7 @@ import { AGY_OAUTH_CLIENT_ID } from "@oh-my-pi/pi-ai/providers/antigravity-cli/c
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { z } from "zod";
+import { formatAntigravityUserAgent, resolveNativeClientIdentity } from "./native-identity";
 import { antigravityFetch } from "./transport";
 
 export const PROVIDER_ID = "google-antigravity";
@@ -18,11 +19,10 @@ const CLIENT_SECRET = atob("R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY=");
 const SCOPES = ["cloud-platform", "userinfo.email", "userinfo.profile", "cclog", "experimentsandconfigs", "aicode"]
   .map((scope) => `https://www.googleapis.com/auth/${scope}`).join(" ");
 
-// agy 1.5.29 build string and default native consumer formatter (AGY-PROTOCOL.md).
+// Resolve version and client library from the installed agy binary so identity
+// updates with the CLI instead of pinning a release-specific User-Agent.
 export function antigravityUserAgent(): string {
-  const arch = process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
-  const os = process.platform === "win32" ? "windows" : process.platform;
-  return `antigravity/cli/1.5.29 (aidev_client; os_type=${os}; arch=${arch}; cl=1041714785; auth_method=consumer)`;
+  return formatAntigravityUserAgent(resolveNativeClientIdentity());
 }
 
 export function isAntigravityTokenRequest(url: URL, body: RequestInit["body"]): boolean {
@@ -58,7 +58,10 @@ async function requestToken(
   try {
     response = await fetcher(TOKEN_ENDPOINT, {
       method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "Go-http-client/1.1",
+      },
       body: new URLSearchParams({ ...params, client_id: AGY_OAUTH_CLIENT_ID, client_secret: CLIENT_SECRET }).toString(),
       signal: requestSignal,
     });
@@ -129,10 +132,15 @@ class ConsumerOAuthFlow extends OAuthCallbackFlow {
     }, this.fetcher, signal);
     let email: string | undefined;
     try {
-      const response = await this.fetcher(USERINFO_ENDPOINT, {
-        headers: { Authorization: `Bearer ${tokens.access}` },
+      const userinfoOptions: BunFetchRequestInit & { http2?: boolean } = {
+        headers: {
+          Authorization: `Bearer ${tokens.access}`,
+          "User-Agent": "Go-http-client/2.0",
+        },
         ...(signal ? { signal } : {}),
-      });
+        http2: true,
+      };
+      const response = await this.fetcher(USERINFO_ENDPOINT, userinfoOptions);
       if (response.ok) email = userinfo.safeParse(await response.json()).data?.email;
     } catch {
       // Userinfo is best-effort; only cancellation ends sign-in here.

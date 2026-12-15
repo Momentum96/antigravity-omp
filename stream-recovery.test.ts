@@ -6,7 +6,7 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { mock } from "node:test";
 import { scheduler, setImmediate } from "node:timers/promises";
-import { CCPA_ENDPOINT } from "./auth";
+import { antigravityUserAgent, CCPA_ENDPOINT } from "./auth";
 import { fixtureRoster, loadExtension } from "./extension-fixture";
 import { clearNativeModels, discoverNativeModels, ensureNativeRoster, rememberNativeModels } from "./native-models";
 import { antigravityFetch, closeAntigravityTransport } from "./transport";
@@ -167,11 +167,7 @@ test("streams CCPA through the public SDK and preserves segmented generation ide
   const [initial, resume, replay] = fixture.requests;
   if (!initial || !resume || !replay) throw new Error("Missing generation segments");
   const { headers } = initial;
-  const arch = process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
-  const os = process.platform === "win32" ? "windows" : process.platform;
-  expect(headers.get("user-agent")).toBe(
-    `antigravity/cli/1.5.29 (aidev_client; os_type=${os}; arch=${arch}; cl=1041714785; auth_method=consumer)`,
-  );
+  expect(headers.get("user-agent")).toBe(antigravityUserAgent());
   expect(headers.get("authorization")).toBe(`Bearer ${token}`);
   expect(headers.get("content-type")).toBe("application/json");
   expect(headers.get("accept-encoding")).toBe("gzip");
