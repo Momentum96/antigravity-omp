@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test";
 import { streamSimple, unregisterCustomApis, type FetchImpl, type Model, type SimpleStreamOptions, type ToolChoice } from "@oh-my-pi/pi-ai";
 import { GoogleApiError, isAuthRetryableError, status as errorStatus } from "@oh-my-pi/pi-ai/error";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts, requireSupportedEffort, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
-import { fixtureRoster, loadExtension } from "./extension-fixture";
+import { fixtureFetch, fixtureRoster, loadExtension, loopbackJson } from "./extension-fixture";
 import { antigravityUserAgent, CCPA_ENDPOINT } from "./auth";
 import { clearNativeModels, discoverNativeModels, ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
+import { antigravityFetch } from "./transport";
 import { envelope } from "./wire";
 
 const cases: { id: string; choice?: ToolChoice; modelProvider?: string; mode?: string; names?: string[] }[] = [
@@ -28,6 +30,8 @@ const cases: { id: string; choice?: ToolChoice; modelProvider?: string; mode?: s
 
 const probePath = "/v1internal:fetchAvailableModels";
 const generationPath = "/v1internal:streamGenerateContent?alt=sse";
+const aclPath = "/v1internal:writeTrajectoryAcls";
+const telemetryUrl = "https://play.googleapis.com/log";
 
 function generate(model: Model, options: SimpleStreamOptions) {
   return streamSimple(model, { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] }, options).result();
@@ -70,7 +74,7 @@ test.each(["initial", "recovery"].flatMap((phase) => [false, true].map((shutdown
       await release.promise;
       return fixtureKey("recovered-owner-token");
     },
-    fetch: receiver,
+    fetch: fixtureFetch({ tokens: ["fixture-account-token", "recovered-owner-token"], receive: receiver }),
   });
   try {
     await recovering.promise;
@@ -96,8 +100,11 @@ test.each(["initial", "recovery"].flatMap((phase) => [false, true].map((shutdown
     if (fresh) {
       const freshModel = fresh.projected.find(({ id }) => id === model.id);
       if (!freshModel) throw new Error("Missing fresh Flash fixture model");
-      expect((await generate(freshModel, { apiKey: fixtureKey("fresh-owner-token"), fetch: receiver })).stopReason)
-        .toBe("stop");
+      const freshResult = await generate(freshModel, {
+        apiKey: fixtureKey("fresh-owner-token"),
+        fetch: fixtureFetch({ tokens: ["fresh-owner-token"], receive: receiver }),
+      });
+      expect(freshResult.stopReason).toBe("stop");
       expect(calls.slice(phase === "recovery" ? 1 : 0)).toEqual([
         `Bearer fresh-owner-token ${probePath}`, `Bearer fresh-owner-token ${generationPath}`,
       ]);
@@ -130,14 +137,17 @@ test.each([false, true].flatMap((startSession) => [false, true].map((nullable) =
   const calls: string[] = [];
   const result = await generate(model, {
     apiKey: fixtureKey("restored-cache-token"),
-    fetch: async (input) => {
-      const url = new URL(input instanceof Request ? input.url : input);
-      const path = `${url.pathname}${url.search}`;
-      calls.push(path);
-      if (path === probePath) return Response.json(fixtureRoster);
-      if (path === generationPath) return okGeneration();
-      throw new Error(`Unexpected restored-cache request ${path}`);
-    },
+    fetch: fixtureFetch({
+      tokens: ["restored-cache-token"],
+      receive: async (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const path = `${url.pathname}${url.search}`;
+        calls.push(path);
+        if (path === probePath) return Response.json(fixtureRoster);
+        if (path === generationPath) return okGeneration();
+        throw new Error(`Unexpected restored-cache request ${path}`);
+      },
+    }),
   });
   expect(result.stopReason).toBe("stop");
   expect(calls).toEqual([probePath, generationPath]);
@@ -186,12 +196,12 @@ test("dispatches prefixed CCPA operations natively without capturing unrelated f
     },
   });
   const original = globalThis.fetch;
-  globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0]) => {
-    fallback.push(new URL(input instanceof Request ? input.url : input).pathname);
-    return new Response("previous");
-  }, { preconnect: original.preconnect });
   try {
-    const fixture = await loadExtension();
+    globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0]) => {
+      fallback.push(new URL(input instanceof Request ? input.url : input).pathname);
+      return new Response("previous");
+    }, { preconnect: original.preconnect });
+    const fixture = await loadExtension([]);
     for (const operation of ["streamGenerateContent", "loadCodeAssist"]) {
       expect(await (await fetch(`${server.url.origin}/ccpa/v1internal:${operation}`, {
         method: "POST", body: "{}", proxy: false, headers: { "User-Agent": antigravityUserAgent() },
@@ -217,6 +227,126 @@ test("dispatches prefixed CCPA operations natively without capturing unrelated f
   }
 });
 
+test("routes host-wrapped CCPA and AICode requests without capturing unrelated userinfo", async () => {
+  const received: unknown[] = [];
+  const fallback: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      received.push({
+        path: new URL(request.url).pathname,
+        method: request.method,
+        userAgent: request.headers.get("user-agent"),
+        accountTrack: request.headers.get("x-aicode-account-track"),
+        authorization: request.headers.get("authorization"),
+      });
+      return new Response("native");
+    },
+  });
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0]) => {
+      fallback.push(new URL(input instanceof Request ? input.url : input).pathname);
+      return new Response("previous");
+    }, { preconnect: original.preconnect });
+    const fixture = await loadExtension([]);
+    const hostWrapper = Object.assign(
+      (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit & { http2?: boolean }) => globalThis.fetch(input, init),
+      { preconnect: globalThis.fetch.preconnect },
+    );
+    const ccpa = await hostWrapper(`${server.url.origin}/ccpa/v1internal:loadCodeAssist`, {
+      method: "POST", body: "{}", proxy: false, headers: { "User-Agent": antigravityUserAgent() },
+    });
+    expect(await ccpa.text()).toBe("native");
+    const request = new Request(`${server.url.origin}/ccpa/v1internal:loadCodeAssist`, {
+      method: "POST",
+      body: "{}",
+      headers: { "User-Agent": antigravityUserAgent(), "X-Aicode-Account-Track": "host-track" },
+    });
+    const fromRequest = await hostWrapper(request, { proxy: false });
+    expect(await fromRequest.text()).toBe("native");
+    const config = await hostWrapper(`${server.url.origin}/v1alpha:fetchConfig`, {
+      method: "GET",
+      proxy: false,
+      headers: { "User-Agent": antigravityUserAgent(), "X-Aicode-Account-Track": "consumer" },
+    });
+    expect(await config.text()).toBe("native");
+    const unrelatedUserinfo = `${server.url.origin}/oauth2/v2/userinfo`;
+    const other = await hostWrapper(unrelatedUserinfo, {
+      proxy: false,
+      headers: { "User-Agent": "Go-http-client/1.1" },
+    });
+    expect(await other.text()).toBe("previous");
+    const native = { userAgent: antigravityUserAgent(), accountTrack: "consumer", authorization: null };
+    expect(received).toEqual([
+      { path: "/ccpa/v1internal:loadCodeAssist", method: "POST", ...native },
+      { path: "/ccpa/v1internal:loadCodeAssist", method: "POST", ...native },
+      { path: "/v1alpha:fetchConfig", method: "GET", ...native },
+    ]);
+    expect(fallback).toEqual(["/oauth2/v2/userinfo"]);
+    fixture.close();
+  } finally {
+    globalThis.fetch = original;
+    await server.stop(true);
+  }
+});
+
+test("keeps host headers on native model discovery and generation", async () => {
+  const received: unknown[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      const path = url.pathname + url.search;
+      received.push({
+        path,
+        hostHeader: request.headers.get("x-host-header"),
+        accountTrack: request.headers.get("x-aicode-account-track"),
+      });
+      if (path === probePath) return Response.json(fixtureRoster);
+      if (path === generationPath) return okGeneration();
+      return new Response(null, { status: 404 });
+    },
+  });
+  const original = globalThis.fetch;
+  const unexpected: string[] = [];
+  const rejectRequest = Object.assign(async (input: Parameters<typeof fetch>[0]) => {
+    unexpected.push(new URL(input instanceof Request ? input.url : input).href);
+    throw new Error("Expected native loopback transport");
+  }, { preconnect: original.preconnect });
+  try {
+    globalThis.fetch = rejectRequest;
+    const fixture = await loadExtension();
+    const { projected } = fixture;
+    const source = projected.find(({ id }) => id === "gemini-3.8-flash");
+    if (!source) throw new Error("Missing Flash fixture model");
+    const model = buildModel({ ...toModelSpec(source), baseUrl: server.url.origin });
+    const hostWrapper: FetchImpl = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.origin !== server.url.origin) return rejectRequest(input);
+      const headers = new Headers(init?.headers);
+      headers.set("x-host-header", "decorated");
+      return globalThis.fetch(input, { ...init, headers, proxy: false });
+    };
+    const result = await generate(model, {
+      apiKey: fixtureKey("host-wrapper-token"),
+      fetch: fixtureFetch({ tokens: ["host-wrapper-token"], baseUrl: model.baseUrl, receive: hostWrapper }),
+    });
+    expect(unexpected).toEqual([]);
+    expect(result.stopReason).toBe("stop");
+    expect(received).toEqual([
+      { path: probePath, hostHeader: "decorated", accountTrack: "consumer" },
+      { path: generationPath, hostHeader: "decorated", accountTrack: "consumer" },
+    ]);
+    fixture.close();
+  } finally {
+    globalThis.fetch = original;
+    await server.stop(true);
+  }
+});
+
 test.each(cases)(
   "sends native $id tool choice $choice as $mode to the HTTP receiver",
   async ({ id, choice, modelProvider, mode, names }) => {
@@ -229,14 +359,14 @@ test.each(cases)(
       port: 0,
       async fetch(request) {
         if (new URL(request.url).pathname === "/v1internal:fetchAvailableModels") {
-          discovery = { headers: request.headers, body: await request.json() };
+          discovery = { headers: request.headers, body: await loopbackJson(request) };
           return Response.json(modelProvider ? { models: {
             ...fixtureRoster.models,
             "gemini-3.8-flash-high": { ...fixtureRoster.models["gemini-3.8-flash-high"], modelProvider },
           } } : fixtureRoster);
         }
         headers = request.headers;
-        body = await request.json();
+        body = await loopbackJson(request);
         return new Response(
           'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}}\n\n',
           { headers: { "Content-Type": "text/event-stream" } },
@@ -272,6 +402,7 @@ test.each(cases)(
         },
         {
           apiKey: JSON.stringify({ token: "local-test-token", projectId: "test-project" }),
+          fetch: fixtureFetch({ tokens: ["local-test-token"], baseUrl: model.baseUrl, receive: antigravityFetch }),
           reasoning,
           ...(choice ? { toolChoice: choice } : {}),
           onPayload: (payload) => {
@@ -432,11 +563,14 @@ test.each([false, true])("unions public effort tiers while retaining each accoun
     const result = await generate(model, {
       apiKey: JSON.stringify({ token: account.token, projectId: account.projectId }),
       reasoning: effort,
-      fetch: async (_input, init) => {
-        const body = envelope.parse(await new Response(init?.body).json());
-        calls.push({ model: body.model, generationConfig: body.request.generationConfig });
-        return okGeneration();
-      },
+      fetch: fixtureFetch({
+        tokens: [account.token],
+        receive: async (_input, init) => {
+          const body = envelope.parse(await new Response(init?.body).json());
+          calls.push({ model: body.model, generationConfig: body.request.generationConfig });
+          return okGeneration();
+        },
+      }),
     });
     expect(result.stopReason).toBe("stop");
     expect(calls).toEqual([{
@@ -468,11 +602,14 @@ test.each([false, true])("unions reasoning across bare/thinking accounts without
     const result = await generate(model, {
       apiKey: JSON.stringify({ token: account.token, projectId: account.projectId }),
       reasoning: high,
-      fetch: async (_input, init) => {
-        const body = envelope.parse(await new Response(init?.body).json());
-        calls.push({ model: body.model, generationConfig: body.request.generationConfig });
-        return okGeneration();
-      },
+      fetch: fixtureFetch({
+        tokens: [account.token],
+        receive: async (_input, init) => {
+          const body = envelope.parse(await new Response(init?.body).json());
+          calls.push({ model: body.model, generationConfig: body.request.generationConfig });
+          return okGeneration();
+        },
+      }),
     });
     expect(result.stopReason).toBe("stop");
     expect(calls).toEqual([{
@@ -523,7 +660,7 @@ test("uses the native empty model-probe body when no project is supplied", async
   }
 });
 
-test("(roster boundary) probes and generates at the selected endpoint even when reusing a bearer", async () => {
+test("(roster boundary) probes, writes the hooked trajectory ACL and generates at each selected endpoint", async () => {
   const { projected } = await loadExtension();
   const model = projected.find(({ id }) => id === "gemini-3.8-flash");
   if (!model) throw new Error("Missing Flash fixture model");
@@ -531,13 +668,14 @@ test("(roster boundary) probes and generates at the selected endpoint even when 
   const customModel = { ...model, baseUrl: `${customOrigin}///` };
   const defaultOrigin = CCPA_ENDPOINT.replace(/\/+$/, "");
   const token = "endpoint-shared-token";
+  const trajectoryId = "hooked-trajectory";
   const requests: unknown[] = [];
   const receiver: FetchImpl = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
     const endpoint = `${url.origin}${url.pathname}${url.search}`;
     const wireId = url.origin === customOrigin ? "gemini-3.8-flash-low" : "gemini-3.8-flash-high";
     const authorization = new Headers(init?.headers).get("authorization");
-    if (url.pathname === probePath) {
+    if (endpoint === customOrigin + probePath || endpoint === defaultOrigin + probePath) {
       requests.push({ endpoint, authorization, method: init?.method, body: init?.body });
       return Response.json({ models: { [wireId]: {
         ...fixtureRoster.models["gemini-3.8-flash-high"],
@@ -545,22 +683,46 @@ test("(roster boundary) probes and generates at the selected endpoint even when 
       } } });
     }
     const wire = envelope.parse(await new Response(init?.body).json());
-    requests.push({ endpoint, authorization, method: init?.method, model: wire.model, modelEnum: wire.request.labels?.model_enum });
+    requests.push({
+      endpoint, authorization, method: init?.method, model: wire.model,
+      modelEnum: wire.request.labels.model_enum, trajectoryId: wire.request.labels.trajectory_id,
+    });
     return okGeneration();
+  };
+  const options = (baseUrl: string): SimpleStreamOptions => {
+    const send = fixtureFetch({ tokens: [token], baseUrl, receive: receiver });
+    return {
+      apiKey: fixtureKey(token),
+      onPayload(payload) {
+        const wire = envelope.parse(payload);
+        wire.request.labels.trajectory_id = trajectoryId;
+        return wire;
+      },
+      fetch(input, init) {
+        const endpoint = input instanceof Request ? input.url : String(input);
+        if (endpoint.endsWith(aclPath)) {
+          const authorization = new Headers(init?.headers).get("authorization");
+          requests.push({ endpoint, authorization, method: init?.method, body: init?.body });
+        }
+        return send(input, init);
+      },
+    };
   };
   const original = globalThis.fetch;
   globalThis.fetch = Object.assign(receiver, { preconnect: original.preconnect });
   try {
-    const options = { apiKey: fixtureKey(token), fetch: receiver };
-    const first = await generate(customModel, options);
+    const first = await generate(customModel, options(customModel.baseUrl));
     expect(nativeWireModel(`Bearer ${token}`, customModel).baseUrl).toBe(customModel.baseUrl);
     expect(nativeWireModel(`Bearer ${token}`, { ...customModel, baseUrl: customOrigin }).requestModelId).toBe("gemini-3.8-flash-low");
-    const second = await generate(model, options);
+    const second = await generate(model, options(model.baseUrl));
+    const acl = { authorization: `Bearer ${token}`, method: "POST", body: JSON.stringify({ trajectoryId }) };
     expect(requests).toEqual([
       { endpoint: `${customOrigin}${probePath}`, authorization: `Bearer ${token}`, method: "POST", body: '{"project":"roster-test-project"}' },
-      { endpoint: `${customOrigin}${generationPath}`, authorization: `Bearer ${token}`, method: "POST", model: "gemini-3.8-flash-low", modelEnum: "CUSTOM_LOW" },
+      { endpoint: `${customOrigin}${aclPath}`, ...acl },
+      { endpoint: `${customOrigin}${generationPath}`, authorization: `Bearer ${token}`, method: "POST", model: "gemini-3.8-flash-low", modelEnum: "CUSTOM_LOW", trajectoryId },
       { endpoint: `${defaultOrigin}${probePath}`, authorization: `Bearer ${token}`, method: "POST", body: '{"project":"roster-test-project"}' },
-      { endpoint: `${defaultOrigin}${generationPath}`, authorization: `Bearer ${token}`, method: "POST", model: "gemini-3.8-flash-high", modelEnum: "DEFAULT_HIGH" },
+      { endpoint: `${defaultOrigin}${aclPath}`, ...acl },
+      { endpoint: `${defaultOrigin}${generationPath}`, authorization: `Bearer ${token}`, method: "POST", model: "gemini-3.8-flash-high", modelEnum: "DEFAULT_HIGH", trajectoryId },
     ]);
     expect(first.content).toContainEqual({ type: "text", text: "OK" });
     expect(second.content).toContainEqual({ type: "text", text: "OK" });
@@ -570,43 +732,66 @@ test("(roster boundary) probes and generates at the selected endpoint even when 
 });
 
 test.each(["cold", "refreshed"])("(roster boundary) uses only the caller transport for a %s token", async (scenario) => {
-  const { projected } = await loadExtension();
+  const { projected, discoveryRequests } = await loadExtension();
   const model = projected.find(({ id }) => id === "gemini-3.8-flash");
   if (!model) throw new Error("Missing Flash fixture model");
   const fallback: string[] = [];
-  const calls: string[] = [];
+  const calls: { url: string; auth: string | null; body: RequestInit["body"] }[] = [];
   const token = `${scenario}-override-token`;
+  const configBase = (process.env.AICODE_ENDPOINT_URL?.trim() || "https://aicode.googleapis.com").replace(/\/+$/, "");
+  const controls = [
+    ...["loadCodeAssist", "fetchAdminControls", "fetchUserInfo", "retrieveUserQuotaSummary", "listExperiments"]
+      .map((operation) => `${CCPA_ENDPOINT}/v1internal:${operation}`),
+    `${configBase}/v1alpha:fetchConfig`,
+    `${configBase}/v1alpha:fetchConfig`,
+  ];
+  const send = fixtureFetch({
+    tokens: ["fixture-account-token", token],
+    async receive(input, init) {
+      const url = input instanceof Request ? input.url : String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (init?.method !== "POST") throw new Error("Expected a model POST");
+      if (url === `${model.baseUrl}${probePath}` && auth === `Bearer ${token}`) return Response.json(fixtureRoster);
+      if (url !== `${model.baseUrl}${generationPath}`) throw new Error(`Unexpected request ${url}`);
+      return auth === "Bearer fixture-account-token" ? new Response(null, { status: 401 }) : okGeneration();
+    },
+  });
+  const expectedReports = scenario === "refreshed" ? 2 : 1;
+  const uploaded = Promise.withResolvers<void>();
+  let reports = 0;
   const original = globalThis.fetch;
-  globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0]) => {
-    const url = new URL(input instanceof Request ? input.url : input);
-    fallback.push(url.href);
-    throw new Error("The caller transport did not authorize this request");
-  }, { preconnect: original.preconnect });
   try {
+    globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0]) => {
+      fallback.push(input instanceof Request ? input.url : String(input));
+      throw new Error("The caller transport did not authorize this request");
+    }, { preconnect: original.preconnect });
     const result = await generate(model, {
       apiKey: ({ error }) => fixtureKey(!error && scenario === "refreshed" ? "fixture-account-token" : token),
-      fetch: async (input, init) => {
-        const url = new URL(input instanceof Request ? input.url : input);
-        if (url.origin !== new URL(model.baseUrl).origin || init?.method !== "POST")
-          throw new Error("Unexpected endpoint or HTTP method");
-        const auth = new Headers(init.headers).get("authorization");
-        const path = `${url.pathname}${url.search}`;
-        calls.push(`${auth} ${path}`);
-        if (path === probePath && auth === `Bearer ${token}`) return Response.json(fixtureRoster);
-        if (path !== generationPath) throw new Error(`Unexpected request ${path}`);
-        if (auth === "Bearer fixture-account-token") return new Response(null, { status: 401 });
-        return okGeneration();
+      fetch(input, init) {
+        const url = input instanceof Request ? input.url : String(input);
+        const auth = new Headers(init?.headers).get("authorization");
+        calls.push({ url, auth, body: init?.body });
+        if (url === telemetryUrl && auth === null && ++reports === expectedReports) uploaded.resolve();
+        return send(input, init);
       },
     });
-    expect({ fallback, calls, stopReason: result.stopReason }).toEqual({
-      fallback: [],
-      calls: [
-        ...(scenario === "refreshed" ? [`Bearer fixture-account-token ${generationPath}`] : []),
-        `Bearer ${token} ${probePath}`,
-        `Bearer ${token} ${generationPath}`,
-      ],
-      stopReason: "stop",
-    });
+    expect(result.stopReason).toBe("stop");
+    const invocation = (auth: string) => [
+      [auth, `${model.baseUrl}${aclPath}`],
+      [auth, `${model.baseUrl}${generationPath}`],
+      [auth, telemetryUrl],
+    ];
+    // Upload reports are asynchronous. Only the authenticated batches bracket generation.
+    expect(calls.filter(({ auth }) => auth !== null).map(({ url, auth }) => [auth, url])).toEqual([
+      ...(scenario === "refreshed" ? invocation("Bearer fixture-account-token") : []),
+      ...[`${model.baseUrl}${probePath}`, ...controls].map((url) => [`Bearer ${token}`, url]),
+      ...invocation(`Bearer ${token}`),
+    ]);
+    await raceWithSignal(uploaded.promise, AbortSignal.timeout(1_000));
+    expect(calls.filter(({ auth }) => auth === null).map(({ url }) => url))
+      .toEqual(Array.from({ length: expectedReports }, () => telemetryUrl));
+    expect(fallback).toEqual([]);
+    expect(discoveryRequests).toEqual([`${CCPA_ENDPOINT}${probePath}`, ...controls, telemetryUrl, telemetryUrl]);
   } finally {
     globalThis.fetch = original;
   }
@@ -646,7 +831,7 @@ test.each([401, 403])("(roster boundary) keeps HTTP %s for lazy lookup and SDK a
         retryStatuses.push(errorStatus(error));
         return fixtureKey(recoveredToken);
       },
-      fetch: receiver,
+      fetch: fixtureFetch({ tokens: [recoveredToken], receive: receiver }),
     });
     expect({
       lazyFailure: lazyFailure instanceof GoogleApiError
@@ -701,7 +886,10 @@ test.each([
     return okGeneration();
   };
   for (const reasoning of THINKING_EFFORTS.filter((effort) => effort === "high" || effort === "xhigh")) {
-    const result = await generate(model, { apiKey: fixtureKey("hydrogen-fixture-token"), fetch: fetcher, reasoning });
+    const result = await generate(model, {
+      apiKey: fixtureKey("hydrogen-fixture-token"), reasoning,
+      fetch: fixtureFetch({ tokens: ["hydrogen-fixture-token"], receive: fetcher }),
+    });
     expect(result.stopReason).toBe("stop");
   }
   expect(attempts).toEqual(expected.map((member, index) => ({
@@ -720,8 +908,7 @@ test("keeps shared-wire budget efforts when no separate tier route is required",
 
 test("restores the original fetch after overlapping extension lifetimes", async () => {
   const original = globalThis.fetch;
-  const first = await loadExtension();
-  const second = await loadExtension();
+  const [first, second] = await Promise.all([loadExtension(), loadExtension()]);
   first.close();
   expect(globalThis.fetch).not.toBe(original);
   second.close();

@@ -5,7 +5,6 @@ import { delimiter, join } from "node:path";
 export interface NativeClientIdentity {
   version: string;
   cl: string;
-  uaAttributes: string[];
 }
 
 export interface NativeClientBinary {
@@ -16,9 +15,8 @@ export interface NativeClientBinary {
 // Used only when no readable local agy binary can be located. Keep in sync
 // with the newest audited consumer identity when updating this fallback.
 const FALLBACK_IDENTITY: NativeClientIdentity = {
-  version: "1.5.31",
-  cl: "1044443475",
-  uaAttributes: ["datacollection_opt_in=false", "telemetry_force_disabled=true"],
+  version: "1.5.32",
+  cl: "1045645575",
 };
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
@@ -128,8 +126,6 @@ function readIdentityFromBinary(path: string): NativeClientIdentity | undefined 
     let version: string | undefined;
     let anchoredVersion: string | undefined;
     let cl: string | undefined;
-    let hasDataCollectionOptOut = false;
-    let hasTelemetryForceDisabled = false;
     for (;;) {
       const bytesRead = readSync(fd, buffer, carry, CHUNK_BYTES, offset);
       if (bytesRead <= 0) break;
@@ -144,9 +140,7 @@ function readIdentityFromBinary(path: string): NativeClientIdentity | undefined 
           if (cl) break;
         }
       }
-      if (!hasDataCollectionOptOut) hasDataCollectionOptOut = text.includes("datacollection_opt_in=false");
-      if (!hasTelemetryForceDisabled) hasTelemetryForceDisabled = text.includes("telemetry_force_disabled=true");
-      if (anchoredVersion && cl && hasDataCollectionOptOut && hasTelemetryForceDisabled) break;
+      if (anchoredVersion && cl) break;
       const nextCarry = Math.min(length, OVERLAP_BYTES);
       buffer.copy(buffer, 0, length - nextCarry, length);
       carry = nextCarry;
@@ -154,10 +148,7 @@ function readIdentityFromBinary(path: string): NativeClientIdentity | undefined 
     }
     version = anchoredVersion ?? version;
     if (!version || !cl) return undefined;
-    const uaAttributes: string[] = [];
-    if (hasDataCollectionOptOut) uaAttributes.push("datacollection_opt_in=false");
-    if (hasTelemetryForceDisabled) uaAttributes.push("telemetry_force_disabled=true");
-    const identity = { version, cl, uaAttributes };
+    const identity: NativeClientIdentity = { version, cl };
     if (cache.size >= maxCacheEntries) cache.delete(cache.keys().next().value ?? "");
     cache.set(path, { statKey, identity });
     return identity;
@@ -197,7 +188,6 @@ export function formatAntigravityUserAgent(identity: NativeClientIdentity): stri
     `arch=${arch}`,
     `cl=${identity.cl}`,
     "auth_method=consumer",
-    ...identity.uaAttributes,
   ];
   return `antigravity/cli/${identity.version} (${attributes.join("; ")})`;
 }

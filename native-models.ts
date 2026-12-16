@@ -4,7 +4,7 @@ import type { FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { collapseVariants, type EffortVariantFamily } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { THINKING_EFFORTS, type Effort } from "@oh-my-pi/pi-catalog/effort";
 import { z } from "zod";
-import { antigravityUserAgent, CCPA_ENDPOINT, PROVIDER_ID } from "./auth";
+import { antigravityApiHeaders, CCPA_ENDPOINT, PROVIDER_ID } from "./auth";
 
 // ModelDetails -> ModelInfo, agy 1.5.27 at 0x101096e10. Keep the native
 // providers distinct from the host's display/routing identity.
@@ -231,11 +231,7 @@ async function fetchRoster(
   const key = rosterKey(authorization, baseUrl);
   const cancellation = signal ? AbortSignal.any([discoveryLifetime.signal, signal]) : discoveryLifetime.signal;
   const requestSignal = AbortSignal.any([cancellation, AbortSignal.timeout(10_000)]);
-  const headers = {
-    Authorization: authorization,
-    "Content-Type": "application/json",
-    "User-Agent": antigravityUserAgent(),
-  };
+  const headers = antigravityApiHeaders(authorization);
   requestSignal.throwIfAborted();
   const response = await fetcher(`${rosterEndpoint(baseUrl)}/v1internal:fetchAvailableModels`, {
     method: "POST",

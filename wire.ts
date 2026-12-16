@@ -63,7 +63,7 @@ const thinkingLevels: Readonly<Record<string, number>> = {
   MAX: 6,
   XHIGH: 7,
 };
-const toolModes: Readonly<Record<string, number>> = {
+export const toolModes: Readonly<Record<string, number>> = {
   MODE_UNSPECIFIED: 0,
   AUTO: 1,
   ANY: 2,

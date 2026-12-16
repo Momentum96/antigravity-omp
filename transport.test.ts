@@ -6,13 +6,17 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 import { setImmediate } from "node:timers/promises";
 import { createGzip, gunzipSync, gzipSync } from "node:zlib";
+import { clearNativeRequestConfig, setNativeGzipMinimum } from "./native-config-store";
 import { antigravityFetch, closeAntigravityTransport } from "./transport";
 import { cert, endpoint, key, listen, post, proxyCert, proxyKey, targetCert, targetKey } from "./transport-fixture";
 
 const originalGzipMinimum = process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+const configuredAccount = "Bearer configured-account";
+const generationPath = "/v1internal:streamGenerateContent";
 
 afterEach(() => {
   closeAntigravityTransport();
+  clearNativeRequestConfig();
   if (originalGzipMinimum === undefined) delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
   else process.env.AGY_GZIP_REQUEST_MIN_BYTES = originalGzipMinimum;
 });
@@ -39,31 +43,39 @@ test.each(["", "/ccpa"])("compresses eligible generation bodies with exact lengt
 });
 
 test.each([
-  { minimum: undefined, body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
-  { minimum: "0", body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
-  { minimum: "-1", body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
-  { minimum: "invalid", body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
-  { minimum: "4096", body: "x".repeat(2_048), path: "/v1internal:streamGenerateContent" },
-  { minimum: "1", body: "{}", path: "/v1internal:streamGenerateContent" },
-  { minimum: "1", body: "x".repeat(2_048), path: "/v1internal:loadCodeAssist" },
-  { minimum: "1", body: "x".repeat(2_048), path: "/oauth/token" },
-])("leaves ineligible bodies uncompressed: %j", async ({ minimum, body, path }) => {
+  { path: generationPath, size: 2048, authorization: configuredAccount, compressed: true },
+  { path: generationPath, size: 2047, authorization: configuredAccount },
+  { path: generationPath, size: 2048, authorization: "Bearer other-account" },
+  { path: generationPath, size: 2048 },
+  { path: generationPath, size: 2048, authorization: configuredAccount, minimum: "", compressed: true },
+  { path: generationPath, size: 2048, authorization: configuredAccount, minimum: "0" },
+  { path: generationPath, size: 2048, authorization: configuredAccount, minimum: "-1" },
+  { path: generationPath, size: 2048, authorization: configuredAccount, minimum: "invalid" },
+  { path: generationPath, size: 2048, authorization: configuredAccount, minimum: "4096" },
+  { path: generationPath, size: 2, minimum: "1" },
+  { path: "/v1internal:loadCodeAssist", size: 2048, minimum: "1" },
+  { path: "/oauth/token", size: 2048, minimum: "1" },
+])("applies account gzip limits and environment overrides: %j", async ({ minimum, size, path, authorization, compressed }) => {
+  setNativeGzipMinimum(configuredAccount, 2048);
   if (minimum === undefined) delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
   else process.env.AGY_GZIP_REQUEST_MIN_BYTES = minimum;
-  const observed = Promise.withResolvers<{ headers: http.IncomingHttpHeaders; body: string }>();
+  const body = "x".repeat(size);
+  const observed = Promise.withResolvers<{ headers: http.IncomingHttpHeaders; body: Buffer }>();
   await using target = await endpoint((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
     request.on("end", () => {
-      observed.resolve({ headers: request.headers, body: Buffer.concat(chunks).toString() });
+      observed.resolve({ headers: request.headers, body: Buffer.concat(chunks) });
       response.end("ok");
     });
   });
-  const response = await antigravityFetch(new URL(path, target.url), post({ body }));
+  const headers = new Headers();
+  if (authorization) headers.set("Authorization", authorization);
+  const response = await antigravityFetch(new URL(path, target.url), post({ body, headers }));
   expect(await response.text()).toBe("ok");
   const received = await observed.promise;
-  expect(received.headers["content-encoding"]).toBeUndefined();
-  expect(received.body).toBe(body);
+  expect(received.headers["content-encoding"]).toBe(compressed ? "gzip" : undefined);
+  expect((compressed ? gunzipSync(received.body) : received.body).toString()).toBe(body);
 });
 
 test("retries a gzip rejection once uncompressed and remembers it until transport shutdown", async () => {
@@ -332,13 +344,20 @@ test("rejects an untrusted TLS endpoint instead of disabling certificate verific
 
 test.each([
   { method: "GET", body: "{}" },
-  { method: "POST", body: new Uint8Array([1]) },
+  { method: "GET", body: new Uint8Array([1]) },
+  { method: "POST", body: new Uint16Array([1]) },
   { method: "POST", body: "{}", proxy: "socks5://localhost:9999" },
 ])("rejects unsupported request inputs: %j", async (options) => {
-  const error = await antigravityFetch("https://localhost:1", options).catch(
+  let requests = 0;
+  await using target = await endpoint((_request, response) => {
+    requests++;
+    response.end();
+  });
+  const error = await antigravityFetch(target.url, post(options)).catch(
     (reason: unknown) => reason,
   );
   expect(error).toBeInstanceOf(TypeError);
+  expect(requests).toBe(0);
 });
 
 test.each(["headers", "body", "cancel"])(
@@ -537,9 +556,9 @@ test("honors provider proxy environment and explicit direct override", async () 
   }
 });
 
-test.each([false, true])(
-  "negotiates HTTP/%s ALPN according to the request protocol mode",
-  async (useHTTP2) => {
+test.each(["userinfo", "Uint8Array", "ArrayBuffer"] as const)(
+  "preserves HTTP/1.1 userinfo and HTTP/2 binary log framing (%s)",
+  async (kind) => {
     const sockets = new Set<net.Socket>();
     const server = http2.createSecureServer({ key, cert, allowHTTP1: true });
     server.on("connection", (socket) => {
@@ -547,18 +566,36 @@ test.each([false, true])(
       socket.once("close", () => sockets.delete(socket));
     });
     server.on("request", (request, response) => {
-      response.end(JSON.stringify({
-        version: request.httpVersion,
-        alpn: (request.socket as tls.TLSSocket).alpnProtocol,
-      }));
+      const chunks: Buffer[] = [];
+      const alpn = (request.socket as tls.TLSSocket).alpnProtocol;
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        response.end(JSON.stringify({
+          version: request.httpVersion,
+          alpn,
+          userAgent: request.headers["user-agent"],
+          bytes: Array.from(Buffer.concat(chunks)),
+        }));
+      });
     });
     const port = await listen(server);
     try {
-      const options = { ...post(), ...(useHTTP2 ? { http2: true } : {}) } as BunFetchRequestInit & { http2?: boolean };
-      const response = await antigravityFetch(`https://127.0.0.1:${port}/oauth`, options);
-      expect(await response.json()).toEqual(
-        useHTTP2 ? { version: "2.0", alpn: "h2" } : { version: "1.1", alpn: "http/1.1" },
-      );
+      const userinfo = kind === "userinfo";
+      const path = userinfo ? "/oauth2/v2/userinfo" : "/log";
+      const view = new Uint8Array([42, 0, 128, 255, 42]).subarray(1, 4);
+      const options: BunFetchRequestInit & { http2?: boolean } = userinfo
+        ? { method: "GET", proxy: false, tls: { ca: cert, serverName: "localhost" } }
+        : {
+            ...post({
+              body: kind === "Uint8Array" ? view : view.slice().buffer,
+              headers: { "Content-Type": "application/octet-stream", "User-Agent": "Go-http-client/2.0" },
+            }),
+            http2: true,
+          };
+      const response = await antigravityFetch(`https://127.0.0.1:${port}${path}`, options);
+      expect(await response.json()).toEqual(userinfo
+        ? { version: "1.1", alpn: "http/1.1", userAgent: "Go-http-client/1.1", bytes: [] }
+        : { version: "2.0", alpn: "h2", userAgent: "Go-http-client/2.0", bytes: [0, 128, 255] });
     } finally {
       for (const socket of sockets) socket.destroy();
       const closed = Promise.withResolvers<void>();
@@ -567,6 +604,47 @@ test.each([false, true])(
     }
   },
 );
+
+test("negotiates h2 and reports the Go HTTP/2 effective SETTINGS values", async () => {
+  const sockets = new Set<net.Socket>();
+  const server = http2.createSecureServer({ key, cert, allowHTTP1: true });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  let settings: unknown;
+  server.on("session", (session) => {
+    session.on("remoteSettings", (value) => {
+      settings = value;
+    });
+  });
+  server.on("request", (request, response) => {
+    response.end(JSON.stringify({ alpn: (request.socket as tls.TLSSocket).alpnProtocol, settings }));
+  });
+  const port = await listen(server);
+  try {
+    const options = { ...post(), http2: true } as BunFetchRequestInit & { http2?: boolean };
+    const response = await antigravityFetch(`https://127.0.0.1:${port}/log`, options);
+    expect(await response.json()).toEqual({
+      alpn: "h2",
+      settings: {
+        headerTableSize: 4096,
+        enablePush: false,
+        maxConcurrentStreams: 4294967295,
+        initialWindowSize: 4194304,
+        maxFrameSize: 1048576,
+        maxHeaderListSize: 10485760,
+        maxHeaderSize: 10485760,
+        enableConnectProtocol: false,
+      },
+    });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    const closed = Promise.withResolvers<void>();
+    server.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
 
 test.each([false, true].flatMap((streaming) => ["", "/ccpa"].map((prefix) => ({ streaming, prefix }))))(
   "preserves UTF-8 bytes with $prefix stream request framing=$streaming", async ({ streaming, prefix }) => {

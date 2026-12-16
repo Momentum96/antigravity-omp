@@ -196,6 +196,59 @@ func TestDecryptPEMLegacyAndUnsupported(t *testing.T) {
 	})
 }
 
+func TestTelemetryRequestGzip(t *testing.T) {
+	const logURL = "https://play.googleapis.com/log"
+	batch := bytes.Repeat([]byte{0x0a, 0x02, 0xff, 0x00}, 256)
+	tests := []struct {
+		name     string
+		rawURL   string
+		body     []byte
+		minimum  string
+		encoding string
+		wantGzip bool
+	}{
+		{"batch at minimum", logURL, batch, "1024", "", true},
+		{"small upload report", logURL, batch[:145], "1024", "", false},
+		{"other host", "https://example.test/log", batch, "1024", "", false},
+		{"other path", "https://play.googleapis.com/logs", batch, "1024", "", false},
+		{"disabled", logURL, batch, "0", "", false},
+		{"already encoded", logURL, batch, "1024", "br", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse(tc.rawURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			headers := http.Header{}
+			if tc.encoding != "" {
+				headers.Set("Content-Encoding", tc.encoding)
+			}
+			got, compressed, err := maybeCompressRequest(u, http.MethodPost, headers, tc.body, true, tc.minimum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if compressed != tc.wantGzip {
+				t.Fatalf("compressed = %v, want %v", compressed, tc.wantGzip)
+			}
+			if compressed {
+				zr, err := gzip.NewReader(bytes.NewReader(got))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer zr.Close()
+				got, err = io.ReadAll(zr)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !bytes.Equal(got, tc.body) {
+				t.Fatal("request body differs from original payload")
+			}
+		})
+	}
+}
+
 type lazyGzipTrackingReader struct {
 	reader io.Reader
 	reads  int

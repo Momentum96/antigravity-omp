@@ -25,9 +25,23 @@ export function antigravityUserAgent(): string {
   return formatAntigravityUserAgent(resolveNativeClientIdentity());
 }
 
+/** Headers used by native agy for CCPA and AICode API calls. */
+export function antigravityApiHeaders(authorization: string, json = true): Record<string, string> {
+  return {
+    Authorization: authorization,
+    ...(json ? { "Content-Type": "application/json" } : {}),
+    "User-Agent": antigravityUserAgent(),
+    "X-Aicode-Account-Track": "consumer",
+  };
+}
+
 export function isAntigravityTokenRequest(url: URL, body: RequestInit["body"]): boolean {
   return url.href === TOKEN_ENDPOINT && typeof body === "string" &&
     new URLSearchParams(body).get("client_id") === AGY_OAUTH_CLIENT_ID;
+}
+
+export function isAntigravityUserinfoRequest(url: URL, userAgent: string | null): boolean {
+  return url.href === USERINFO_ENDPOINT && userAgent === "Go-http-client/1.1";
 }
 
 const oauthText = z.union([z.string().min(1), z.number().transform(String)]);
@@ -132,13 +146,12 @@ class ConsumerOAuthFlow extends OAuthCallbackFlow {
     }, this.fetcher, signal);
     let email: string | undefined;
     try {
-      const userinfoOptions: BunFetchRequestInit & { http2?: boolean } = {
+      const userinfoOptions: RequestInit = {
         headers: {
           Authorization: `Bearer ${tokens.access}`,
-          "User-Agent": "Go-http-client/2.0",
+          "User-Agent": "Go-http-client/1.1",
         },
         ...(signal ? { signal } : {}),
-        http2: true,
       };
       const response = await this.fetcher(USERINFO_ENDPOINT, userinfoOptions);
       if (response.ok) email = userinfo.safeParse(await response.json()).data?.email;
@@ -187,16 +200,13 @@ function provisioningError(message: string, status?: number) {
 }
 
 async function discoverProject(credentials: OAuthCredentials, callbacks: OAuthController, fetcher: FetchImpl) {
-  const headers = {
-    Authorization: `Bearer ${credentials.access}`,
-    "User-Agent": antigravityUserAgent(),
-  };
+  const authorization = `Bearer ${credentials.access}`;
   const signal = AbortSignal.timeout(30000);
   const requestSignal = callbacks.signal ? AbortSignal.any([signal, callbacks.signal]) : signal;
   async function request(path: string, body?: Record<string, unknown>): Promise<unknown> {
     const response = await fetcher(`${CCPA_ENDPOINT}/v1internal${path}`, {
       method: body ? "POST" : "GET",
-      headers: body ? { ...headers, "Content-Type": "application/json" } : headers,
+      headers: antigravityApiHeaders(authorization, body !== undefined),
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: requestSignal,
     });

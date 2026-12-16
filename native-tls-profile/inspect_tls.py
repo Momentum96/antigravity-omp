@@ -135,13 +135,15 @@ class Binary:
         check(text_ptr,'no moduledata text pointer')
         self.text=text_ptr
         off=pcln_file; count,_,_,names,_,_,_,ft=get('<8Q',b,off+8)
-        self.names={}; self.fn={}
+        self.names={}; self.fn={}; self.extra_fns={}
         for j in range(count):
             pc,idx,end=get('<III',b,off+ft+8*j)
             k=off+names+get('<i',b,off+ft+idx+4)[0]
             name=b[k:b.find(b'\0',k)].decode(errors='replace')
             self.names[self.text+pc]=name
             if name.startswith('crypto/tls.'): self.fn[name[11:]]=(self.text+pc,self.text+end)
+            if 'adjustNextProtos' in name or 'stripHTTP2NextProto' in name:
+                self.extra_fns[name]=(self.text+pc,self.text+end)
     def file(self,addr,n=1):
         for a,size,p in self.maps:
             if a<=addr and addr+n<=a+size:return p+addr-a

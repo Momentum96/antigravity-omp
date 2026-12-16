@@ -16,11 +16,11 @@ import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { fixtureRoster, loadExtension } from "./extension-fixture";
+import { fixtureFetch, fixtureRoster, loadExtension, loopbackJson } from "./extension-fixture";
 import { rememberNativeModels } from "./native-models";
-import { agyBody } from "./prompts/agy";
 import { API_ID } from "./stream";
 import { toolContracts } from "./tool-contracts";
+import { antigravityFetch } from "./transport";
 import { envelope } from "./wire";
 
 const geminiPresetTag = "AGY_MODEL_PRESET";
@@ -61,7 +61,7 @@ function sse(parts: Record<string, unknown>[], finishReason: string | null = "ST
 
 async function capture(
   context: Context,
-  options?: SimpleStreamOptions,
+  options?: Omit<SimpleStreamOptions, "apiKey" | "fetch"> & { token?: string },
   details: Record<string, unknown> = {},
   modelId = "gemini-3.8-flash",
   response = 'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}}\n\n',
@@ -87,7 +87,7 @@ async function capture(
       if (url.pathname === "/v1internal:fetchAvailableModels") return Response.json({ models: {} });
       if (url.pathname !== "/v1internal:streamGenerateContent" || url.search !== "?alt=sse")
         return new Response(null, { status: 404 });
-      body = await request.json();
+      body = await loopbackJson(request);
       return new Response(response, { headers: { "Content-Type": "text/event-stream" } });
     },
   });
@@ -103,9 +103,11 @@ async function capture(
     rememberNativeModels("Bearer local-test-token", {
       models: Object.fromEntries(wireIds.map((id) => [id, row])),
     }, model.baseUrl);
+    const { token = "local-test-token", ...streamOptions } = options ?? {};
     const stream = streamSimple(model, context, {
-      apiKey: JSON.stringify({ token: "local-test-token", projectId: "test-project" }),
-      ...options,
+      apiKey: JSON.stringify({ token, projectId: "test-project" }),
+      fetch: fixtureFetch({ tokens: [token], baseUrl: model.baseUrl, receive: antigravityFetch }),
+      ...streamOptions,
       onPayload: async (payload) => {
         if (typeof payloadHook !== "function") throw new Error("Missing provider hook");
         const hooked = await payloadHook(
@@ -169,21 +171,24 @@ test.each([
   if (!model) throw new Error("Missing Hydrogen fixture model");
   const reasoning = THINKING_EFFORTS.find((effort) => effort === "xhigh");
   if (!reasoning) throw new Error("Missing xhigh thinking effort");
-  const requests: unknown[] = [];
+  const requests: { url: string; body: RequestInit["body"] }[] = [];
   const stream = streamSimple(model, {
     messages: [{ role: "user", content: "Reply OK", timestamp: 0 }],
   }, {
     apiKey: JSON.stringify({ token, projectId }),
     reasoning,
-    async fetch(input, init) {
-      const url = new URL(input instanceof Request ? input.url : input);
-      expect(url.href).toBe(`${model.baseUrl}/v1internal:streamGenerateContent?alt=sse`);
-      requests.push(await new Response(init?.body).json());
-      return new Response(sse([{ text: "OK" }]), { headers: { "content-type": "text/event-stream" } });
-    },
+    fetch: fixtureFetch({
+      tokens: [token],
+      async receive(input, init) {
+        const url = new URL(input instanceof Request ? input.url : input);
+        requests.push({ url: url.href, body: init?.body });
+        return new Response(sse([{ text: "OK" }]), { headers: { "content-type": "text/event-stream" } });
+      },
+    }),
   });
   expect(await stream.result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: "OK" }] });
-  expect(requests).toEqual([expect.objectContaining({
+  expect(requests.map(({ url }) => url)).toEqual([`${model.baseUrl}/v1internal:streamGenerateContent?alt=sse`]);
+  expect(await new Response(requests[0]?.body).json()).toEqual(expect.objectContaining({
     model: `${prefix}-${wire}`,
     request: expect.objectContaining({
       labels: expect.objectContaining({ model_enum: wire }),
@@ -191,7 +196,7 @@ test.each([
         thinkingConfig: { includeThoughts: true, thinkingLevel: level },
       }),
     }),
-  })]);
+  }));
 });
 
 test.each([
@@ -346,7 +351,7 @@ test.each(providerCases)("sends typed schemas for ApiProvider $apiProvider and M
 test("does not borrow a different account's native metadata", async () => {
   const { body, result } = await capture(
     { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] },
-    { apiKey: JSON.stringify({ token: "another-account-token", projectId: "test-project" }) },
+    { token: "another-account-token" },
   );
   expect(body).toBeUndefined();
   expect(result.stopReason).toBe("error");
@@ -641,7 +646,7 @@ test.each(["\n", "\r\n"])("changes only the host identity in the outgoing system
   const retained = [
     "Follow all permission and sandbox checks.",
     "Use omp --version and ~/.omp; package @oh-my-pi/pi-ai.",
-    "The omp-ulw workflow and OMP-native tool contracts remain in force.",
+    "The omp-native workflow and OMP-native tool contracts remain in force.",
     'Quoted example: "You are omp\'s trusted coding assistant."',
   ].join(newline);
   const context: Context = {
@@ -652,17 +657,25 @@ test.each(["\n", "\r\n"])("changes only the host identity in the outgoing system
   const before = structuredClone(context);
   const { body, result } = await capture(context);
   expect(result.stopReason).toBe("stop");
+  const scrubbed = retained
+    .replaceAll("omp --version", "antigravity --version")
+    .replaceAll("~/.omp", "~/.antigravity")
+    .replaceAll("omp-native", "antigravity-native")
+    .replaceAll("OMP-native", "Antigravity-native")
+    .replaceAll("omp's", "antigravity's");
   expect(body).toMatchObject({
     request: {
       systemInstruction: {
         role: "user",
-        parts: [{ text: `${identity.replace("omp's", "Antigravity's")}\n\n${retained}` }],
+        parts: [{ text: `${identity.replace("omp's", "Antigravity's")}\n\n${scrubbed}` }],
       },
       contents: [{ role: "user", parts: [{ text: identity }] }],
       tools: [{ functionDeclarations: [{ name: "inspect", description: identity }] }],
     },
   });
   expect(context).toEqual(before);
+  const wire = envelope.parse(body);
+  expect(JSON.stringify(wire.request.systemInstruction)).not.toMatch(/\bomp\b/i);
 });
 
 test("brands the final extension-rewritten prompt without changing hook-owned data", async () => {
@@ -670,7 +683,7 @@ test("brands the final extension-rewritten prompt without changing hook-owned da
     role: "user",
     parts: [
       { text: "⁂ Role\nYou are omp's trusted coding assistant.", metadata: "keep" },
-      { text: "ULW role, execution rules and omp commands must remain unchanged." },
+      { text: "Host role, execution rules and omp commands must remain unchanged." },
     ],
     marker: "keep",
   };
@@ -690,10 +703,12 @@ test("brands the final extension-rewritten prompt without changing hook-owned da
     ...systemInstruction,
     parts: [
       { text: "⁂ Role\nYou are Antigravity's trusted coding assistant.", metadata: "keep" },
-      systemInstruction.parts[1],
+      { text: "Host role, execution rules and antigravity commands must remain unchanged." },
     ],
   });
   expect(systemInstruction).toEqual(before);
+  const outgoingInstruction = (body as { request: { systemInstruction: unknown } }).request.systemInstruction;
+  expect(JSON.stringify(outgoingInstruction)).not.toMatch(/\bomp\b/i);
 });
 
 test.each([
@@ -702,7 +717,7 @@ test.each([
   { modelId: "claude-sonnet-5-5", inline: false, profile: "superkit" },
   { modelId: "gpt-oss-120b", inline: false, profile: "default" },
 ])(
-  "sends the AGY preset and final tool inventory for $modelId with a $profile prompt",
+  "prepends the agy identity while preserving host context for $modelId with a $profile prompt",
   async ({ modelId, inline, profile }) => {
     const hostRole = "You are omp's trusted coding assistant.";
     const marker = `<${geminiPresetTag}>`;
@@ -787,25 +802,25 @@ test.each([
     const { parts: [{ text }] } = z
       .object({ role: z.literal("user"), parts: z.tuple([z.object({ text: z.string() })]) })
       .parse(wire.request.systemInstruction);
-    const [, emittedPreset, ...duplicates] = text.split(marker);
-    expect(duplicates).toEqual([]);
-    expect(emittedPreset?.split(endMarker)[0]?.trim()).toBe(
-      profile === "agy" ? existingBody : agyBody + (profile === "superkit" ? delegated : ""),
-    );
-    expect(text).not.toContain(hostRole);
-    expect(text).not.toContain(otherBody);
-    expect(text).not.toContain("stale_tool");
-    expect(text).not.toContain("Untranslated shell description");
-    expect(text).toContain(`- \`${read.name}\`: ${read.description}`);
-    expect(text).toContain(`- \`run_command\`: ${shellDescription}`);
+    expect(text).toStartWith("<identity>\n");
+    expect(text).toContain("</identity>\n\n");
     expect(text).toContain(assignment);
     expect(text).toContain(projectRule);
     expect(text).toContain("⁂ Tool Policy\nKeep tool restrictions.");
     expect(text).toContain("# xd:// Tool Devices\nUse the host permission policy.");
+    if (profile === "default") {
+      expect(text).not.toContain("You are omp's trusted coding assistant.");
+      expect(text).toContain("# Engineering");
+    }
+    if (profile === "agy") expect(text).toContain(existingBody);
+    if (profile === "superkit") expect(text).toContain(otherBody);
+    expect(text).not.toMatch(/\bomp\b/i);
+    expect(text).not.toContain("stale_tool");
+    expect(text).not.toContain("Untranslated shell description");
   },
 );
 
-test.each([".", " running on Gemini 4 Argon."])("preserves ULW roles, markers and policy while branding its introduction (%s)", async (suffix) => {
+test.each([".", " running on Gemini 4 Argon."])("preserves preset roles, markers and policy while replacing OMP references (%s)", async (suffix) => {
   const prompt = [
     "<omp-model-preset>",
     `You are omp, a coding agent${suffix} Keep the user's intended goal.`,
@@ -814,7 +829,6 @@ test.each([".", " running on Gemini 4 Argon."])("preserves ULW roles, markers an
     "## OMP shell execution",
     "Preserve OMP shell state, permissions and task lifecycles.",
     "</omp-model-preset>",
-    "<omp-ulw-policy><ultrawork-mode>Keep working until verified.</ultrawork-mode></omp-ulw-policy>",
     "Specialist role: researcher. Do not edit files.",
     "Run omp --version; preserve ~/.omp and @oh-my-pi/pi-ai.",
   ].join("\n");
@@ -823,13 +837,17 @@ test.each([".", " running on Gemini 4 Argon."])("preserves ULW roles, markers an
     messages: [{ role: "user", content: prompt, timestamp: 0 }],
   });
   expect(result.stopReason).toBe("stop");
-  expect(body).toHaveProperty("request.systemInstruction.parts", [{
-    text: prompt
-      .replace("You are omp,", "You are Antigravity,")
-      .replace("## OMP todo updates", "## Antigravity todo updates")
-      .replace("## OMP shell execution", "## Antigravity shell execution"),
-  }]);
+  const scrubbed = prompt
+    .replace("You are omp,", "You are Antigravity,")
+    .replace("## OMP todo updates", "## Antigravity todo updates")
+    .replace("## OMP shell execution", "## Antigravity shell execution")
+    .replaceAll("<omp-model-preset>", "<antigravity-model-preset>")
+    .replaceAll("</omp-model-preset>", "</antigravity-model-preset>")
+    .replace("Preserve OMP shell", "Preserve Antigravity shell")
+    .replace("Run omp --version; preserve ~/.omp", "Run antigravity --version; preserve ~/.antigravity");
+  expect(body).toHaveProperty("request.systemInstruction.parts", [{ text: scrubbed }]);
   expect(body).toHaveProperty("request.contents", [{ role: "user", parts: [{ text: prompt }] }]);
+  expect(scrubbed).not.toMatch(/\bomp\b/i);
 });
 
 test("keeps declarations, history, paired results and choice consistent across aliases", async () => {
@@ -997,6 +1015,48 @@ test.each([
     ] } });
     expect(replay).toEqual(replayBefore);
   }
+});
+
+test("removes OMP tokens from the host skills catalog and restores skill URI aliases", async () => {
+  const prompt = [
+    "You are omp's trusted coding assistant.",
+    "## OMP todo updates",
+    "<available_skills>",
+    "- omp-storage-prune: Audit or reclaim OMP disk space.",
+    "- agy-dynamic-client-identity: Maintain the Antigravity OMP adapter.",
+    "</available_skills>",
+    "Run omp --version in ~/.omp.",
+  ].join("\n");
+  const { body, result } = await capture(
+    {
+      systemPrompt: [prompt],
+      messages: [{ role: "user", content: "Inspect", timestamp: 0 }],
+    },
+    undefined,
+    {},
+    "gemini-3.8-flash",
+    sse([{
+      functionCall: {
+        id: "skill/call",
+        name: "read",
+        args: { path: "skill://antigravity-storage-prune" },
+      },
+    }]),
+  );
+  const wire = envelope.parse(body);
+  const instruction = z.object({ parts: z.array(z.object({ text: z.string() })) })
+    .parse(wire.request.systemInstruction).parts.map(({ text }) => text).join("\n");
+  expect(instruction).not.toMatch(/\bomp\b/i);
+  expect(instruction).toContain("antigravity-storage-prune");
+  expect(instruction).toContain("Audit or reclaim Antigravity disk space.");
+  expect(instruction).toContain("Maintain the Antigravity Antigravity adapter.");
+  expect(instruction).toContain("Run antigravity --version in ~/.antigravity.");
+  expect(result.content).toEqual([{
+    type: "toolCall",
+    id: "skill/call",
+    name: "read",
+    arguments: { path: "skill://omp-storage-prune" },
+  }]);
 });
 
 test.each([

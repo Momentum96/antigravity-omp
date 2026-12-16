@@ -1,7 +1,7 @@
 import type { UsageLimit, UsageProvider } from "@oh-my-pi/pi-ai";
 import { GoogleApiError } from "@oh-my-pi/pi-ai/error";
 import { z } from "zod";
-import { antigravityUserAgent, CCPA_ENDPOINT, PROVIDER_ID } from "./auth";
+import { antigravityApiHeaders, CCPA_ENDPOINT, PROVIDER_ID } from "./auth";
 import { antigravityFetch } from "./transport";
 
 const bucketSchema = z.object({
@@ -33,11 +33,7 @@ export const antigravityUsage: UsageProvider = {
     // before loading extensions, as it does for the standalone usage command.
     const response = await antigravityFetch(`${CCPA_ENDPOINT}/v1internal:retrieveUserQuotaSummary`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-        "User-Agent": antigravityUserAgent(),
-      },
+      headers: antigravityApiHeaders(`Bearer ${accessToken}`),
       body: JSON.stringify({ project: projectId }),
       signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]),
     });

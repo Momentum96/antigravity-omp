@@ -70,5 +70,15 @@ replace(
 output_dir.mkdir(parents=True, exist_ok=True)
 output = output_dir / 'handshake_client.go'
 output.write_text(text)
-(output_dir / 'overlay.json').write_text(json.dumps({'Replace': {str(source): str(output)}}))
+alpn_target = Path(__file__).resolve().parent.parent / 'native-http' / 'profile_alpn.go'
+alpn_file = output_dir / 'profile_alpn.go'
+def go_strings(values):
+    return '[]string{' + ','.join(json.dumps(value) for value in values) + '}'
+alpn_file.write_text(
+    'package main\n\n'
+    '// Generated from the selected agy binary by native-tls-profile/generate.py.\n'
+    'var nativeHTTP1ALPN = ' + go_strings(p['alpn']['http1']) + '\n'
+    'var nativeHTTP2ALPN = ' + go_strings(p['alpn']['http2']) + '\n'
+)
+(output_dir / 'overlay.json').write_text(json.dumps({'Replace': {str(source): str(output), str(alpn_target): str(alpn_file)}}))
 (output_dir / 'profile.json').write_text(json.dumps(p, sort_keys=True, separators=(',', ':')))

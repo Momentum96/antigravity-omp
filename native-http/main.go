@@ -583,10 +583,11 @@ func normaliseHeaders(pairs [][2]string) http.Header {
 }
 
 func maybeCompressRequest(u *url.URL, method string, headers http.Header, body []byte, hasBody bool, gzipMinimum string) ([]byte, bool, error) {
-	if method != "POST" || !hasBody || ccpaOperationPath(u.Path) != "/v1internal:streamGenerateContent" {
+	if method != "POST" || !hasBody || headers.Get("Content-Encoding") != "" {
 		return body, false, nil
 	}
-	if headers.Get("Content-Encoding") != "" {
+	telemetryLog := u.Path == "/log" && strings.EqualFold(u.Hostname(), "play.googleapis.com")
+	if !telemetryLog && ccpaOperationPath(u.Path) != "/v1internal:streamGenerateContent" {
 		return body, false, nil
 	}
 	minimum := parseGzipMinimum(gzipMinimum)
@@ -1188,9 +1189,9 @@ func identityVerifierWithContext(parent context.Context, verifyURL string, timeo
 }
 
 func makeTLSConfig(spec tlsSpec, serverName string, http2 bool, handshakeTimeout time.Duration) (*tls.Config, error) {
-	nextProtos := []string{"http/1.1"}
+	nextProtos := nativeHTTP1ALPN
 	if http2 {
-		nextProtos = []string{"h2", "http/1.1"}
+		nextProtos = nativeHTTP2ALPN
 	}
 	cfg := &tls.Config{
 		ServerName: serverName,

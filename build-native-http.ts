@@ -366,13 +366,11 @@ function currentCodeKey(toolchain: GoToolchain): string {
     join(root, "build-native-http.ts"),
     join(root, "native-identity.ts"),
     join(root, "native-http", "main.go"),
+    join(root, "native-http", "profile_alpn.go"),
     join(root, "native-http", "go.mod"),
     join(profileRoot, "inspect_tls.py"),
     join(profileRoot, "profile.py"),
-    join(profileRoot, "shape.py"),
     join(profileRoot, "generate.py"),
-    join(profileRoot, "shapes-arm64.json"),
-    join(profileRoot, "shapes-amd64.json"),
   ];
   const keyInputs = {
     toolchain: toolchain.selection,

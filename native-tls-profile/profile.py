@@ -72,11 +72,59 @@ def validate_extensions(exts):
     check(exts==EXTENSIONS_RAW,f'marshal ext stores {exts}')
     return [x for x in exts if x not in EXTENSIONS_IGNORED]
 
-def build_profile(ciphers,groups,shares,signatures,versions,extensions,ids,methods,name,tag):
+def alpn_token(raw):
+    raw=raw.rstrip(b'\0')
+    if not 2<=len(raw)<=16: return None
+    if any(not (48<=c<=57 or 65<=c<=90 or 97<=c<=122 or c in b'./_-') for c in raw): return None
+    return raw.decode('ascii')
+
+def final_tokens(found):
+    unique=[]
+    for value in found:
+        if value not in unique: unique.append(value)
+    return [value for value in unique if not any(len(other)>len(value) and other.startswith(value) for other in unique)]
+
+def arm64_alpn_tokens(data):
+    regs={}; found=[]
+    for (w,) in struct.iter_unpack('<I',data):
+        op=w&0xff800000; rd=w&31
+        if op not in (0xd2800000,0xf2800000): continue
+        imm=(w>>5)&0xffff; shift=((w>>21)&3)*16
+        value=(imm<<shift) if op==0xd2800000 else ((regs.get(rd,0)&~(0xffff<<shift))|(imm<<shift))
+        regs[rd]=value&0xffffffffffffffff
+        token=alpn_token(regs[rd].to_bytes(8,'little'))
+        if token: found.append(token)
+    return final_tokens(found)
+
+def amd64_alpn_tokens(data):
+    found=[]
+    for i in range(len(data)-5):
+        if data[i]==0x66 and data[i+1]==0x81 and data[i+2]==0x38:
+            token=alpn_token(struct.pack('<H',get('<H',data,i+3)[0]))
+            if token: found.append(token)
+        elif data[i]==0x48 and 0xb8<=data[i+1]<=0xbf and i+10<=len(data):
+            token=alpn_token(struct.pack('<Q',get('<Q',data,i+2)[0]))
+            if token: found.append(token)
+    return final_tokens(found)
+
+def extract_alpn(b):
+    keys=[name for name in b.extra_fns if name.endswith('net/http.adjustNextProtos.func1')]
+    check(len(keys)==1,'native ALPN predicate missing')
+    start,end=b.extra_fns[keys[0]]
+    p=b.file(start,end-start)
+    data=b.b[p:p+end-start]
+    found=set(arm64_alpn_tokens(data) if b.arch=='arm64' else amd64_alpn_tokens(data))
+    check(found=={'h2','http/1.1'},f'native HTTP ALPN set {sorted(found)}')
+    check(any(name.endswith('.stripHTTP2NextProto') for name in b.extra_fns),'native Cloud Code ALPN stripping')
+    # Go net/http.adjustNextProtos appends h2 then http/1.1 when missing; predicate order is not wire order.
+    http2=['h2','http/1.1']
+    return dict(http1=[value for value in http2 if value!='h2'],http2=http2)
+
+def build_profile(ciphers,groups,shares,signatures,versions,extensions,ids,methods,name,tag,alpn):
     check('crypto/ecdh.(*x25519Curve).GenerateKey' in methods and ids==[1,1,2,3],'HPKE suite or KEM')
     body=34+1+2+2*len(ciphers)+2+2+9+name+4+5+5+2*len(extensions[extensions.index(5):])
     payload=((body+31)//32)*32+tag
-    return dict(ciphers=ciphers,groups=groups,signatures=signatures,versions=versions,extensions=extensions,shares=shares,ech=dict(kdf=ids[0],aeads=ids[1:],maxName=name,tag=tag,enc=32,payload=payload,total=42+payload))
+    return dict(ciphers=ciphers,groups=groups,signatures=signatures,versions=versions,extensions=extensions,shares=shares,ech=dict(kdf=ids[0],aeads=ids[1:],maxName=name,tag=tag,enc=32,payload=payload,total=42+payload),alpn=alpn)
 
 def derive_arm64(b):
     aes,other=take_slices(slices(b,'(*Config).cipherSuites'),2,'cipher slices missing')
@@ -112,7 +160,7 @@ def derive_arm64(b):
     globals=[a for _,a,k in b.refs(grease) if k=='ldr'][:4]
     ids=[get('<H',b.data(get('<Q',b.data(a,8))[0]+off,2))[0] for a,off in zip(globals,[8,24,24,24])]
     methods=[b.names.get(get('<Q',b.data(a+24,8))[0]) for _,a,k in b.refs(grease) if k=='add']
-    return build_profile(c,groups,shares,sigs,versions,exts,ids,methods,name,tag)
+    return build_profile(c,groups,shares,sigs,versions,exts,ids,methods,name,tag,extract_alpn(b))
 
 def derive_amd64(b):
     a=Amd64Ops(b)
@@ -177,11 +225,9 @@ def derive_amd64(b):
     globals_=[t for p,t,k in a.refs(grease) if k=='ldr'][:4]
     ids=[get('<H',b.data(get('<Q',b.data(gl,8))[0]+off,2))[0] for gl,off in zip(globals_,[8,24,24,24])]
     methods=[b.names.get(get('<Q',b.data(t+24,8))[0]) for p,t,k in a.refs(grease) if k=='add']
-    return build_profile(c,groups,shares,sigs,versions,exts,ids,methods,name,tag)
+    return build_profile(c,groups,shares,sigs,versions,exts,ids,methods,name,tag,extract_alpn(b))
 
 def derive(b):
-    from shape import guard
-    guard(b)
     if b.arch=='arm64': return derive_arm64(b)
     if b.arch=='amd64': return derive_amd64(b)
     check(False,'unsupported architecture '+str(b.arch))

@@ -3,11 +3,13 @@ import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { z } from "zod";
-import { antigravityOAuth, CCPA_ENDPOINT, isAntigravityTokenRequest, PROVIDER_ID } from "./auth";
+import { antigravityOAuth, CCPA_ENDPOINT, isAntigravityTokenRequest, isAntigravityUserinfoRequest, PROVIDER_ID } from "./auth";
+import { clearNativeControlState, type NativeControlEvent, warmNativeControlPlane } from "./native-control";
 import { clearNativeModels, discoverNativeModels, type NativeModelSpec } from "./native-models";
+import { sendNativeTelemetry } from "./native-telemetry";
 import { nativeAgentRequest, type ProtocolContext } from "./protocol";
 import { API_ID, streamAntigravity } from "./stream";
-import { antigravityFetch, ccpaOperation, closeAntigravityTransport } from "./transport";
+import { antigravityFetch, ccpaOperation, closeAntigravityTransport, getAntigravityTransportSignal } from "./transport";
 import { antigravityUsage } from "./usage";
 
 const apiKey = z.object({
@@ -54,6 +56,36 @@ interface ExtensionAPI {
 
 let fetchInstallation: { previous: typeof fetch; current: typeof fetch; users: number } | undefined;
 
+async function readRequestBody(request: Request, signal: AbortSignal, inspectForm: boolean): Promise<ArrayBuffer> {
+  if (request.bodyUsed) throw new TypeError("Request body has already been consumed.");
+  const reader = (inspectForm ? request.clone() : request).body?.getReader();
+  if (!reader) return new ArrayBuffer(0);
+  const cancel = () => {
+    // Both branches of a cloned form must cancel to stop its source. Do not
+    // wait for the source's cleanup before rejecting the aborted fetch.
+    const pending = [reader.cancel(signal.reason)];
+    if (inspectForm && request.body) pending.push(request.body.cancel(signal.reason));
+    void Promise.allSettled(pending);
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    if (signal.aborted) {
+      cancel();
+      signal.throwIfAborted();
+    }
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) return Bun.concatArrayBuffers(chunks);
+      chunks.push(value);
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
 export default function antigravityExtension(pi: ExtensionAPI): void {
   let auth: Pick<AuthStorage["oauth"], "accessAll"> | undefined;
   let catalog = new Map<string, Model>();
@@ -74,10 +106,17 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       const { token, projectId, accountId, email } = apiKey.parse(JSON.parse(key));
       accounts.push({ token, projectId, account: accountId ?? email ?? projectId });
     }
-    const rosters = await Promise.all(accounts.map(async (account) => ({
-      account: account.account,
-      models: await discoverNativeModels(account),
-    })));
+    if (released) return [];
+    const activeFetch = globalThis.fetch;
+    const rosters = await Promise.all(accounts.map(async (account) => {
+      const roster = { account: account.account, models: await discoverNativeModels(account) };
+      if (released || !account.projectId || !roster.models.length) return roster;
+      const lifetime = getAntigravityTransportSignal();
+      const events: NativeControlEvent[] = [];
+      await warmNativeControlPlane(account, activeFetch, (event) => events.push(event));
+      if (events.length && !lifetime.aborted) void sendNativeTelemetry(account.token, "startup", activeFetch);
+      return roster;
+    }));
     const union = new Map<string, NativeModelSpec>();
     for (const { account, models } of rosters) {
       for (const model of models) {
@@ -141,20 +180,56 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   };
   pi.registerProvider(PROVIDER_ID, config);
 
-  // Let the host decorate the fetch first; only direct CCPA and this installed
-  // application's Google token requests use the native HTTP framing.
+  // Let the host decorate native requests before the Go bridge frames them.
   if (!fetchInstallation) {
     const previous = globalThis.fetch;
     const current: typeof fetch = Object.assign(
       async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-        const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+        const request = input instanceof Request ? input : undefined;
+        const headers = new Headers(init?.headers ?? request?.headers);
         const url = new URL(input instanceof Request ? input.url : input);
+        const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
         const ua = headers.get("user-agent");
-        const ccpa = (ua?.startsWith("antigravity/cli/") || ua?.startsWith("antigravity/hub/")) &&
-          ccpaOperation(url) !== undefined;
-        return ccpa || isAntigravityTokenRequest(url, init?.body)
-          ? antigravityFetch(input, init)
-          : previous(input, init);
+        const nativeAgent = ua?.startsWith("antigravity/cli/") || ua?.startsWith("antigravity/hub/");
+        const ccpa = nativeAgent && ccpaOperation(url) !== undefined;
+        const fetchConfig = method === "GET" && nativeAgent && url.pathname.endsWith("/v1alpha:fetchConfig") &&
+          headers.get("x-aicode-account-track") === "consumer";
+        const telemetry = method === "POST" && url.href === "https://play.googleapis.com/log" && ua === "Go-http-client/2.0";
+        const userinfo = method === "GET" && isAntigravityUserinfoRequest(url, ua);
+        const token = method === "POST" && url.href === "https://oauth2.googleapis.com/token";
+        if (!(ccpa || fetchConfig || telemetry || userinfo || token)) return previous(input, init);
+        const inherited = request && {
+          signal: init?.signal === undefined ? request.signal : init.signal,
+          redirect: init?.redirect ?? request.redirect,
+        };
+        const { body: override, ...options } = init ?? {};
+        let body = override ?? undefined;
+        if ((method === "GET" || method === "HEAD") && (body !== undefined || request?.body))
+          throw new TypeError("Request with GET/HEAD method cannot have a body.");
+        if (request && body === undefined && method === "POST") {
+          // Only inspect a native form. A different OAuth client still needs the original body.
+          if (token && (ua !== "Go-http-client/1.1" ||
+            !headers.get("content-type")?.startsWith("application/x-www-form-urlencoded"))) return previous(input, init);
+          const lifetime = getAntigravityTransportSignal();
+          const signal = inherited?.signal ? AbortSignal.any([inherited.signal, lifetime]) : lifetime;
+          body = await readRequestBody(request, signal, token);
+          if (token) {
+            if (!isAntigravityTokenRequest(url, new TextDecoder().decode(body))) return previous(input, init);
+            // The clone supplied the bytes. Mark the matching original consumed.
+            await request.body?.cancel();
+          }
+          signal.throwIfAborted();
+        } else if (token && !isAntigravityTokenRequest(url, body)) return previous(input, init);
+        if (ccpa) headers.set("X-Aicode-Account-Track", "consumer");
+        const routedInit = {
+          ...options,
+          ...inherited,
+          method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          http2: telemetry,
+        };
+        return antigravityFetch(url, routedInit);
       },
       { preconnect: previous.preconnect },
     );
@@ -170,6 +245,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     if (--installation.users === 0) {
       if (globalThis.fetch === installation.current) globalThis.fetch = installation.previous;
       fetchInstallation = undefined;
+      clearNativeControlState();
       clearNativeModels();
       closeAntigravityTransport();
     }

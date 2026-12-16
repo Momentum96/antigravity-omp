@@ -2,6 +2,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { randomBytes, X509Certificate } from "node:crypto";
 import type * as tls from "node:tls";
 import { ensureNativeBridgePort, shutdownNativeBridge } from "./native-bridge";
+import { requestGzipMinimum } from "./native-config-store";
 
 type BridgeFetchInit = BunFetchRequestInit & { http2?: boolean };
 
@@ -338,25 +339,27 @@ export function closeAntigravityTransport(): void {
   shutdownNativeBridge();
 }
 
-/** Native Go HTTP/1.1 transport; OMP-level input validation and result wrapping only. */
+/** Native Go transport; OMP-level input validation and result wrapping only. */
 export const antigravityFetch: FetchImpl = async (input, init) => {
   if (input instanceof Request)
     throw new TypeError("Antigravity transport requires a string or URL.");
   const url = new URL(input);
-  const options: BunFetchRequestInit = {
+  const options: BridgeFetchInit = {
     ...init,
     signal: init?.signal
       ? AbortSignal.any([init.signal, transportLifetime.signal])
       : transportLifetime.signal,
   };
   const signal = options.signal ?? transportLifetime.signal;
-  const http2 = (init as BridgeFetchInit | undefined)?.http2 === true;
+  const http2 = options.http2 === true;
   const method = options.method ?? "GET";
-  if (
-    (method !== "POST" || typeof options.body !== "string") &&
-    (method !== "GET" || options.body !== undefined)
-  ) {
-    throw new TypeError("Antigravity transport requires a string POST body or a bodyless GET.");
+  const body = options.body;
+  const bytes = typeof body === "string" ? Buffer.from(body, "utf8")
+    : body instanceof Uint8Array ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+    : body instanceof ArrayBuffer ? Buffer.from(body)
+    : undefined;
+  if (method === "GET" ? body !== undefined : method !== "POST" || !bytes) {
+    throw new TypeError("Antigravity transport requires a string/binary POST body or a bodyless GET.");
   }
   if (options.unix || options.session)
     throw new TypeError("Unix sockets and fetch sessions are unsupported.");
@@ -393,9 +396,7 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
   new Headers(options.headers).forEach((value, name) => {
     headers.push([name, value]);
   });
-  const bodyBase64 = typeof options.body === "string"
-    ? Buffer.from(options.body, "utf8").toString("base64")
-    : undefined;
+  const bodyBase64 = bytes?.toString("base64");
   signal.throwIfAborted();
 
   const ca = await pemList(options.tls?.ca);
@@ -440,7 +441,7 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
       ...(typeof options.redirect === "string" ? { redirect: options.redirect } : {}),
       proxyInsecure,
       ...(http2 ? { http2: true } : {}),
-      gzipMinimum: process.env.AGY_GZIP_REQUEST_MIN_BYTES ?? "",
+      gzipMinimum: requestGzipMinimum(headers),
       tcpDialTimeoutMs: process.env.AGY_TCP_DIAL_TIMEOUT_MS ?? "",
       tlsHandshakeTimeoutMs: process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS ?? "",
     },

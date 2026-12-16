@@ -78,6 +78,7 @@ function parseClientHello(hello: Buffer) {
 }
 
 interface TlsProfile {
+  alpn: { http1: string[]; http2: string[] };
   ciphers: number[];
   extensions: number[];
   groups: number[];
@@ -193,12 +194,12 @@ test("HTTPS connections use the Go native TLS stack", async () => {
   const expected = extractedProfile();
   const hello = await captureClientHello({});
   const parsed = expectClientHello(hello, expected);
-  expect(parsed.alpn).toEqual(["http/1.1"]);
+  expect(parsed.alpn).toEqual(expected.alpn.http1);
 });
 
 test("HTTP/2 requests advertise the native default ALPN in the extracted profile", async () => {
   const expected = extractedProfile();
   const hello = await captureClientHello({ http2: true } as BunFetchRequestInit & { http2?: boolean });
   const parsed = expectClientHello(hello, expected);
-  expect(parsed.alpn).toEqual(["h2", "http/1.1"]);
+  expect(parsed.alpn).toEqual(expected.alpn.http2);
 });

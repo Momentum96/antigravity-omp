@@ -158,7 +158,7 @@ const grep = contract({
   hostName: "grep",
   hostSchema: hostGrep,
   description:
-    "Search text inside the workspace. Supports single-line literal matches and returns OMP search output.",
+    "Search text inside the workspace. Supports single-line literal matches.",
   schema: z.strictObject({
     SearchPath: searchPath,
     Query: z
@@ -208,7 +208,7 @@ const find = contract({
   hostName: "glob",
   hostSchema: hostGlob,
   description:
-    "Find files and directories recursively by filename glob inside the workspace. Supports ASCII names, * and ?, with smart case. Returns OMP path results.",
+    "Find files and directories recursively by filename glob inside the workspace. Supports ASCII names, * and ?, with smart case.",
   schema: z.strictObject({
     SearchDirectory: searchPath,
     Pattern: z
@@ -242,7 +242,7 @@ const write = contract({
   hostName: "write",
   hostSchema: hostWrite,
   description:
-    "Write complete file contents. Requires explicit Overwrite=true and does not append. Existing OMP write permissions still apply.",
+    "Write complete file contents. Requires explicit Overwrite=true and does not append. Existing write permissions still apply.",
   schema: z.strictObject({
     Path: relativePath,
     Content: z.string(),

@@ -1,14 +1,14 @@
 # antigravity-omp
 
-Google Antigravity 계정에서 제공하는 Gemini, Claude, GPT-OSS 모델을 OMP에서 사용하는 확장입니다.
+Google Antigravity 계정의 Gemini, Claude, GPT-OSS 모델을 OMP에서 사용하는 확장입니다. Google 서버가 보는 클라이언트 지문을 실제 `agy` CLI와 맞추기 위해 네트워크 요청과 프롬프트의 다음 부분을 모킹합니다.
 
 ## 요구 사항
 
 - Bun과 OMP.
-- 읽을 수 있는 지원 `agy` 바이너리. 확장은 이 바이너리에서 `agy` 정체성 정보와 TLS 프로필을 정적으로 추출합니다. `PI_AGY_PATH`, `PATH`, 일반 설치 위치, `~/.omp/antigravity-cli/bin/<version>/agy` 순서로 찾습니다. 지원하는 바이너리가 없으면 요청을 처리할 수 없습니다.
-- Go. 확장은 첫 요청 때 로컬 HTTP 서버인 Go 사이드카를 자동으로 빌드하고 캐시합니다. 빌드는 Go 1.27.5 툴체인과 `GOEXPERIMENT=boringcrypto`를 씁니다. `go` 명령이 `PATH`나 기본 설치 위치에 있어야 합니다.
-- Python 3. `agy` 바이너리에서 TLS 프로필을 정적으로 추출할 때 씁니다.
-- Linux에서는 `gcc`나 `clang` 같은 C 컴파일러. Linux에서는 Go BoringCrypto 백엔드가 필요하므로 `CGO_ENABLED=1`로 빌드합니다. macOS와 Windows에서는 `CGO_ENABLED=0`으로 빌드합니다.
+- Go. 첫 요청 때 Go 사이드카를 자동으로 빌드하고 캐시합니다. Go 1.27.5 툴체인과 `GOEXPERIMENT=boringcrypto`를 사용하며 `go` 명령이 `PATH`나 기본 설치 위치에 있어야 합니다.
+- Python 3. `agy` 바이너리에서 TLS ClientHello 프로필을 정적으로 추출할 때 사용합니다.
+- 읽을 수 있는 `agy` 바이너리. `PI_AGY_PATH`를 지정하면 그 파일만 사용하고, 지정하지 않으면 `PATH`, 일반 설치 위치, `~/.omp/antigravity-cli/bin/<version>/agy` 순서로 찾습니다.
+- Linux에서는 `gcc` 또는 `clang`. Linux는 `CGO_ENABLED=1`, macOS와 Windows는 `CGO_ENABLED=0`으로 빌드합니다.
 
 ## 설치와 사용
 
@@ -19,39 +19,115 @@ bun install
 omp install .
 ```
 
-OMP를 다시 시작하고 `/login`에서 Google Antigravity에 로그인한 뒤 모델을 선택합니다. `/usage`를 열고 Enter를 누르면 로그인한 Antigravity 계정별 쿼터와 다음 초기화까지 남은 시간을 볼 수 있습니다. 터미널에서는 `omp usage --provider google-antigravity`를 실행합니다.
+OMP를 다시 시작하고 `/login`에서 Google Antigravity에 로그인한 뒤 모델을 선택합니다. `/usage`를 열고 Enter를 누르면 계정별 쿼터를 봅니다. 터미널에서는 `omp usage --provider google-antigravity`를 실행합니다.
 
-## 동작 방식
+## 클라이언트 신원 모킹
 
-### 요청 처리
+- User-Agent는 선택한 `agy` 바이너리에서 버전과 changelist를 읽어 `antigravity/cli/<version> (aidev_client; os_type=<os>; arch=<arch>; cl=<changelist>; auth_method=consumer)` 형식으로 만듭니다.
+- 바이너리에서 버전과 changelist를 찾지 못하면 `1.5.32`와 `1045645575`를 사용합니다.
+- User-Agent에 telemetry 속성을 붙이지 않습니다.
+- 모든 CCPA와 AICode 요청에 `X-Aicode-Account-Track: consumer`를 넣습니다.
+- 생성 요청에는 모델 헤더나 호출 헤더의 `X-Goog-Request-Reason`과 `X-Goog-User-Project`만 선택적으로 넘깁니다. `X-Aicode-Account-Track`과 인증 헤더는 호출자가 바꾸지 못합니다.
+- `Accept`, `X-Goog-Api-Client`, `X-Client-Data` 헤더는 보내지 않습니다.
 
-모든 업스트림 HTTP와 HTTPS 요청은 Go 사이드카가 처리합니다. 사이드카 코드는 `native-http/main.go`에 있습니다. 요청과 응답의 gzip 압축, 리다이렉트, HTTP와 HTTPS CONNECT 프록시, CA와 클라이언트 인증서, 연결 풀, TLS 협상, SSE 스트리밍, 취소를 Go가 맡습니다. Node HTTPS 대체 경로는 없습니다. 클라이언트 인증서 키의 passphrase는 레거시 암호화 PEM과 PKCS#8 PBES2 AES-CBC를 지원합니다.
+## HTTP와 TLS 모킹
 
-### 서버 인증서 검사
+모든 업스트림 요청은 Go 사이드카가 처리합니다.
 
-JavaScript `checkServerIdentity` 콜백은 실제 목적지 TLS 핸드셰이크 중에 실행됩니다. Go의 `VerifyConnection`이 루프백 확인 엔드포인트를 통해 콜백을 호출합니다. 리다이렉트나 새 연결처럼 새 TLS 핸드셰이크가 필요할 때마다 콜백을 다시 호출합니다. 콜백마다 별도의 확인 URL을 사용하므로 연결 풀도 따로 분리됩니다.
+| 요청 | HTTP | ALPN | User-Agent |
+| --- | --- | --- | --- |
+| CCPA 제어, 모델 조회, 생성 | HTTP/1.1 | `http/1.1` | CLI User-Agent |
+| AICode `fetchConfig` | HTTP/1.1 | `http/1.1` | CLI User-Agent |
+| OAuth 토큰 교환, 갱신, `userinfo` | HTTP/1.1 | `http/1.1` | `Go-http-client/1.1` |
+| `play.googleapis.com/log` | HTTP/2 | `h2,http/1.1` | `Go-http-client/2.0` |
 
-### 프록시와 연결 풀
+TLS ClientHello는 선택한 `agy` 바이너리에서 정적으로 추출합니다. cipher 목록, key exchange group, key share, signature algorithm, TLS version, extension 순서, ECH GREASE, ALPN 목록을 맞춥니다. 추출기는 Mach-O thin, ELF64, PE32+의 arm64와 amd64를 지원합니다. `agy` 바이너리가 바뀌면 프로필을 다시 추출하고, 빌드 입력이 바뀌면 사이드카를 다시 빌드합니다.
 
-Go는 HTTPS 프록시 연결의 TLS 설정을 목적지 TLS 설정과 분리합니다. 프록시 정책은 요청과 리다이렉트 홉마다 전체 프록시 환경 변수와 `NO_PROXY`를 기준으로 다시 계산합니다. 연결 풀 키에는 TLS 설정, 프록시 모드와 URL, 전체 프록시 환경 변수, 타임아웃, `http2` 설정이 들어갑니다.
+압축 응답은 상태 코드와 헤더를 먼저 전달한 뒤 본문을 풉니다. 압축을 푼 응답에서는 `Content-Encoding`과 `Content-Length`를 전달하지 않습니다.
 
-### gzip 응답과 415 재시도
+## 제어 요청 모킹
 
-응답 gzip 디코딩은 지연됩니다. 상태 코드와 헤더는 gzip 헤더를 읽기 전에 먼저 전달됩니다. Go가 디코더를 연결하면 전달 메타데이터에서 `Content-Encoding`과 `Content-Length`를 제거합니다. 압축 요청이 리다이렉트 없이 HTTP 415를 받으면 415 응답 본문을 바로 닫습니다. 같은 호스트에 압축을 끄고 원본 본문으로 한 번 재시도합니다.
+프로젝트와 모델이 있는 계정은 액세스 토큰마다 다음 요청을 한 번 보냅니다.
 
-### `agy` 바이너리 추출
+1. `POST /v1internal:loadCodeAssist`, 본문 `{"metadata":{"ideType":"ANTIGRAVITY"}}`.
+2. `POST /v1internal:fetchAdminControls`, 본문 `{"project":"<project>"}`.
+3. `POST /v1internal:fetchUserInfo`, 본문 `{"project":"<project>"}`.
+4. `POST /v1internal:retrieveUserQuotaSummary`, 본문 `{"project":"<project>"}`.
+5. `POST /v1internal:listExperiments`, 본문 `{"project":"<project>"}`.
+6. `GET https://aicode.googleapis.com/v1alpha:fetchConfig`를 두 번 보냅니다.
 
-`agy` 정체성 정보와 ClientHello 프로필은 `agy` 바이너리를 실행하지 않고 정적으로 추출합니다. 정체성 정보에는 버전, changelist, telemetry 속성이 들어갑니다. 지원 형식은 Mach-O thin, ELF64, PE32+입니다. ELF64는 PIE와 정적 바이너리, Android APS2 압축 재배치를 포함합니다. PE32+는 arm64와 amd64를 지원합니다. 현재 1.5.31 플랫폼 바이너리는 모두 같은 프로필을 냅니다.
+생성 전에는 선택한 생성 엔드포인트로 `POST /v1internal:writeTrajectoryAcls`를 보냅니다. 본문은 `{"trajectoryId":"<trajectory-id>"}`이고, 같은 토큰과 엔드포인트와 trajectory에는 한 번만 보냅니다.
 
-### 캐시와 빌드
+## CCPA 생성 요청 모킹
 
-선택한 `agy` 바이너리나 TLS 프로필 추출기, 사이드카 소스가 바뀌면 캐시를 무효화하고 다시 추출하고 빌드합니다. 동시에 시작한 콜드 빌드는 하나의 진행 중인 빌드를 공유합니다. 소스 변경은 파일 stat 서명으로 감지합니다. 형식, 함수 형태, 프로필 검증이 실패하면 오래된 바이너리로 대체하지 않고 요청을 실패시킵니다.
+- 요청 envelope는 `requestType: "agent"`, `userAgent: "antigravity"`, 고정 `sessionId`, `requestId: "agent/<cascade>/<timestamp>/<trajectory>/<step>"`를 사용합니다.
+- `labels`에 `cascade_id`, `root_cascade_id`, `trajectory_id`, `request_id`, `last_step_index`, `model_enum`, `used_claude`, `used_claude_conservative`, `used_non_gemini_model`을 채웁니다.
+- 함수 선언은 항상 typed schema로 보냅니다. `toolConfig`는 명시한 경우에만 넣고 Gemini 계열 `auto`는 `VALIDATED`, 그 밖의 `auto`는 `AUTO`, `required`는 `ANY`, `none`은 `NONE`, 이름 지정은 `ANY`와 `allowedFunctionNames`를 사용합니다.
+- `maxOutputTokens`와 `thinkingConfig`는 계정 모델 roster 값을 사용합니다. thinking level은 대문자 CCPA enum으로 보냅니다.
+- continuation token이 있으면 다음 구간에 `request.continuationToken`을 넣고 바깥 `requestId`를 새 UUID로 만듭니다. 다음 호출은 이전 `responseId`를 `labels.last_execution_id`로 넘깁니다.
+- 응답 SSE는 `response` 래퍼를 풀어 스트리밍하고 usage를 누적합니다.
 
-### HTTP 버전
+## 툴 이름과 스키마 모킹
 
-CCPA 트래픽은 HTTP/1.1을 쓰므로 ALPN으로 `http/1.1`을 보냅니다. OAuth userinfo 요청만 HTTP/2를 쓰므로 ALPN으로 `h2,http/1.1`을 보냅니다.
+서버로 나가는 툴 이름을 네이티브 이름으로 바꿉니다.
 
-상세 주의사항과 검증 범위는 [AGY-PROTOCOL.md](AGY-PROTOCOL.md)에 있습니다.
+| OMP 툴 | 서버 툴 |
+| --- | --- |
+| `read` | `read_file` |
+| `bash` | `run_command` |
+| `eval` | `run_workflow` |
+| `todo` | `update_steps` |
+| `write` | `write_file` |
+| `edit` | `edit_file` |
+| `task` | `invoke_subagent` |
+| `web_search` | `search_web` |
+| `ask` | `ask_question` |
+| `grep` | `grep_search` |
+| `glob` | `find_by_name` |
+
+`read`, `grep`, `glob`, `write`는 호스트 기능을 유지하려고 원래 declaration과 네이티브 declaration을 함께 내보냅니다. 응답의 툴 호출은 원래 OMP 이름으로 되돌립니다.
+
+## 시스템 프롬프트 모킹
+
+- OMP가 만든 기본 프롬프트 앞에 다음 `agy` identity 블록을 붙입니다.
+
+```text
+<identity>
+You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team.
+You are working with a USER to solve their task.
+The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.
+</identity>
+```
+
+- 호스트 프롬프트의 `# Tool Inventory`는 최종 `functionDeclarations` 기준으로 다시 씁니다.
+- 최종 `systemInstruction`의 모든 텍스트에서 독립 `OMP`와 `omp` 토큰을 `Antigravity`와 `antigravity`로 바꿉니다. 스킬 이름과 설명도 포함합니다.
+- 스킬 이름이 `antigravity-...`로 바뀐 경우 모델의 `skill://antigravity-...` 요청을 호스트 `read`에 넘길 때 `skill://omp-...`로 되돌립니다.
+- 코드모드 안내는 최종 `functionDeclarations`와 `toolConfig`를 기준으로 `<antigravity-code-mode>` 별도 파트에 만듭니다. `eval` 스키마가 JS 또는 Python을 지원하고 호출이 허용될 때만 붙입니다.
+
+## 텔레메트리 모킹
+
+- `https://play.googleapis.com/log`로 HTTP/2 POST를 보냅니다. `Content-Type`은 `application/octet-stream`입니다.
+- `agy` 1.5.32 캡처에서 가져온 startup 이벤트 25개와 generation 이벤트 20개를 템플릿으로 사용합니다. 전송 껍데기의 `clientInfo`, `logSource`, `requestTime`은 매번 새로 만듭니다.
+- 보낼 때마다 이벤트 안의 UUID를 새 UUID로 바꾸고, 저장된 밀리초와 마이크로초 타임스탬프를 현재 시각으로 옮깁니다. 배치의 `requestTime`과 업로드 보고서 ID도 새로 만듭니다.
+- 이벤트 배치는 `logSource 2747`, Bearer 인증, 중첩 `clientInfo`를 사용합니다.
+- 배치 전송에 성공하면 `logSource 2992` 업로드 보고서를 인증 헤더 없이 보냅니다.
+- 캡처한 1.5.32 환경에서는 1024바이트 이상인 이벤트 배치를 gzip으로 압축하고 145바이트 보고서는 압축하지 않았습니다. 현재 기준은 아래 요청 압축 모킹 규칙을 따릅니다.
+
+## 요청 압축 모킹
+
+생성 요청과 텔레메트리 배치의 gzip 기준은 다음 순서로 정합니다.
+
+1. `AGY_GZIP_REQUEST_MIN_BYTES`에 양의 정수가 있으면 그 값을 씁니다.
+2. 아니면 두 `fetchConfig` 응답에서 처음 나온 유효한 `gzip-request-min-bytes` 값을 씁니다.
+3. 둘 다 없으면 `listExperiments`의 같은 플래그를 씁니다.
+
+기준 이상이고 충분히 줄어드는 본문만 gzip으로 압축합니다. 압축한 요청이 리다이렉트 없이 HTTP 415를 받으면 원본 본문으로 한 번 재시도하고, 사이드카를 종료할 때까지 해당 호스트의 압축을 끕니다.
+
+## OAuth 모킹
+
+- Google OAuth 엔드포인트와 `redirect_uri=http://localhost:<port>`, PKCE S256, consumer scope 순서, `prompt=consent`를 사용합니다.
+- 토큰 교환과 갱신은 HTTP/1.1과 `Go-http-client/1.1`로 보냅니다.
+- `GET https://www.googleapis.com/oauth2/v2/userinfo`도 HTTP/1.1과 `Go-http-client/1.1`로 보냅니다.
 
 ## 검증
 
@@ -62,6 +138,4 @@ bun test
 cd native-http && go test ./...
 ```
 
-Go 사이드카만 빌드하거나 추출과 빌드 실패를 진단하려면 `bun run build:go`를 실행합니다. 이 명령은 추출기와 Go 빌드 오류를 자세히 출력하고 실패할 때 0이 아닌 코드로 끝납니다.
-
-플랫폼 바이너리 비교는 `AGY_PLATFORM_BINARIES=/tmp/agy-platforms bun test native-platform.test.ts`로 실행합니다. 이 환경 변수가 없어도 `native-platform.test.ts`의 지원하지 않는 바이너리 형식 거부 테스트는 실행됩니다. 플랫폼 바이너리 비교만 건너뜁니다.
+TLS 프로필 추출과 Go 빌드만 따로 확인하려면 `bun run build:go`를 실행합니다. 플랫폼 바이너리 비교는 `AGY_PLATFORM_BINARIES=/tmp/agy-platforms bun test native-platform.test.ts`로 실행합니다.

@@ -33,7 +33,7 @@ import {
   type GenerateContentResponse,
 } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { assertProviderEnabled } from "@oh-my-pi/pi-ai/registry/oauth";
-import { createAbortSourceTracker } from "@oh-my-pi/pi-ai/utils/abort";
+import { createAbortSourceTracker, raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import type { RawHttpRequestDump } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import {
   armPreResponseTimeout,
@@ -55,11 +55,14 @@ import {
 import { fetchWithRetry, readSseJson } from "@oh-my-pi/pi-utils";
 import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { z } from "zod";
-import { antigravityUserAgent } from "./auth";
-import { toolContracts } from "./tool-contracts";
+import { antigravityApiHeaders } from "./auth";
+import { nativeToolView, standaloneCodeMode } from "./native-code-mode";
+import { warmNativeControlPlane, writeTrajectoryAcls } from "./native-control";
 import { ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
-import { agyBody } from "./prompts/agy";
+import { sendNativeTelemetry } from "./native-telemetry";
+import { agyIdentityBlock } from "./prompts/agy-identity";
 import { StreamingFunctionCalls } from "./streaming-function-calls";
+import { toolContracts } from "./tool-contracts";
 import { antigravityFetch, getAntigravityTransportSignal } from "./transport";
 import { json, nativeWireRequest, type envelope } from "./wire";
 
@@ -70,6 +73,9 @@ const identity = z.object({
   project_id: z.string().min(1).optional(),
   expiresAt: z.number().optional(),
   expires: z.number().optional(),
+});
+const trajectory = z.object({
+  request: z.object({ labels: z.object({ trajectory_id: z.string().min(1) }) }),
 });
 type Part = { [name: string]: z.infer<typeof json> };
 const part = json.transform((value, ctx): Part => {
@@ -233,6 +239,9 @@ function toolRoutes(context: Context, choice: SimpleStreamOptions["toolChoice"])
     incoming.set(alias, tool.name);
   }
   return {
+    hostName(wireName: string) {
+      return incoming.get(wireName) ?? wireName;
+    },
     declarations(tool: Tool) {
       // Keep the full host surface (including URI targets and complex searches)
       // alongside the narrower native alias, not behind a validator fallback.
@@ -289,6 +298,14 @@ function toolRoutes(context: Context, choice: SimpleStreamOptions["toolChoice"])
       }
     },
     async restore(call: ToolCall, cwd: string): Promise<ToolCall> {
+      if (call.name === "read" && typeof call.arguments.path === "string") {
+        const path = call.arguments.path;
+        if (path.startsWith("skill://antigravity-"))
+          call = {
+            ...call,
+            arguments: { ...call.arguments, path: `skill://omp-${path.slice("skill://antigravity-".length)}` },
+          };
+      }
       const name = incoming.get(call.name);
       if (name === undefined) return call;
       const route = contracts.get(name);
@@ -318,20 +335,19 @@ function toolRoutes(context: Context, choice: SimpleStreamOptions["toolChoice"])
   };
 }
 
-const advertisedTools = z
-  .array(
-    z.object({
-      functionDeclarations: z
-        .array(z.object({ name: z.string(), description: z.string().optional() }))
-        .optional(),
-    }),
-  )
-  .optional();
-const agyPresetTag = "AGY_MODEL_PRESET";
 const ompToolInventory =
   /^# Tool Inventory\r?\n[^\r\n]*(?:\r?\n(?:- | {2})[^\r\n]*)*|^## functions\r?\n\r?\nnamespace functions \{\r?\n[\s\S]*?^\} \/\/ namespace functions(?=\r?$)/m;
 
-function antigravitySystemPrompt(text: string, tools: unknown): string {
+function stripOmpBranding(text: string): string {
+  return text.replace(/(?<![A-Za-z])omp(?![A-Za-z])/gi, (match) =>
+    match === match.toUpperCase() ? "Antigravity" : "antigravity",
+  );
+}
+
+function antigravitySystemPrompt(
+  text: string,
+  declared?: readonly { readonly name: string; readonly description?: string | undefined }[],
+): string {
   const runtime = /\r?\n([⁂§]) Runtime\r?\n[\s\S]*?(?=\r?\n\1 Tool Policy\r?\n)/.exec(text);
   if (!runtime) return text;
   const head = text.slice(0, runtime.index);
@@ -345,67 +361,66 @@ function antigravitySystemPrompt(text: string, tools: unknown): string {
     /^([⁂§] Role\r?\n)You are omp's trusted coding assistant\.(?=\r?$)/m.exec(head);
   // Explicit custom prompts do not have an OMP-owned role to replace.
   if (!role) return text;
-  const newline = runtime[0].startsWith("\r\n") ? "\r\n" : "\n";
-  let nextHead = head;
-  if (profile?.[2] !== agyPresetTag) {
-    // Superkit appends specialist execution rules inside its marked profile.
-    const scope = profile?.[3]?.match(/(?:\r?\n){2}## Delegated execution\r?\n[\s\S]*$/)?.[0] ?? "";
-    const preset = [
-      `<${agyPresetTag}>`,
-      agyBody.replaceAll("\n", newline) + scope,
-      `</${agyPresetTag}>`,
-    ].join(newline);
-    nextHead =
-      head.slice(0, role.index) + (role[1] ?? "") + preset + head.slice(role.index + role[0].length);
-  }
-
-  // The final declarations already account for active tools, alias collisions,
-  // and any capability/description edits made by the awaited payload hooks.
-  const declared = advertisedTools.safeParse(tools);
-  if (!declared.success) return nextHead + text.slice(runtime.index);
-  const descriptions = (declared.data ?? []).flatMap(({ functionDeclarations = [] }) =>
-    functionDeclarations.map(({ name, description }) =>
+  let base = text;
+  if (declared) {
+    const newline = runtime[0].startsWith("\r\n") ? "\r\n" : "\n";
+    const descriptions = declared.map(({ name, description }) =>
       description ? `- \`${name}\`: ${description.replace(/\r?\n/g, `${newline}  `)}` : `- \`${name}\``,
-    ),
-  );
-  const inventory = descriptions.length ? ["# Tool Inventory", ...descriptions].join(newline) : "";
-  const runtimeText = runtime[0];
-  // Injected skills and rules precede the host's Internal URLs section.
-  const toolAreaAt = Math.max(0, runtimeText.lastIndexOf(`${newline}# Internal URLs${newline}`));
-  const toolArea = runtimeText.slice(toolAreaAt);
-  const nextToolArea = ompToolInventory.test(toolArea)
-    ? toolArea.replace(ompToolInventory, () => inventory)
-    : toolArea + (inventory ? `${newline}${inventory}${newline}` : "");
-  return nextHead + runtimeText.slice(0, toolAreaAt) + nextToolArea
-    + text.slice(runtime.index + runtimeText.length);
+    );
+    const inventory = descriptions.length ? ["# Tool Inventory", ...descriptions].join(newline) : "";
+    const runtimeText = runtime[0];
+    const toolAreaAt = Math.max(0, runtimeText.lastIndexOf(`${newline}# Internal URLs${newline}`));
+    const toolArea = runtimeText.slice(toolAreaAt);
+    const nextToolArea = ompToolInventory.test(toolArea)
+      ? toolArea.replace(ompToolInventory, () => inventory)
+      : toolArea + (inventory ? `${newline}${inventory}${newline}` : "");
+    base = text.slice(0, runtime.index) + runtimeText.slice(0, toolAreaAt) + nextToolArea
+      + text.slice(runtime.index + runtimeText.length);
+  }
+  base = base.replace(/^(?:[⁂§] Role\r?\n)?You are omp's trusted coding assistant\.(?:\r?\n){1,2}/, "");
+  if (base.startsWith("<identity>")) return base;
+  const newline = base.includes("\r\n") ? "\r\n" : "\n";
+  return agyIdentityBlock.replaceAll("\n", newline) + newline + base;
 }
 
 /** Project the final system instruction after the other extensions have run. */
-function nativeSystemInstruction(payload: unknown, isAntigravity: boolean): unknown {
+function nativeSystemInstruction(
+  payload: unknown,
+  hostName?: (wireName: string) => string,
+): unknown {
   if (!payload || typeof payload !== "object" || !("request" in payload)) return payload;
   const request = payload.request;
-  if (!request || typeof request !== "object" || !("systemInstruction" in request)) return payload;
-  const instruction = request.systemInstruction;
+  if (!request || typeof request !== "object") return payload;
+  const instruction = "systemInstruction" in request ? request.systemInstruction : { role: "user", parts: [] };
   if (!instruction || typeof instruction !== "object" || !("parts" in instruction)) return payload;
   if (!Array.isArray(instruction.parts)) return payload;
-  let changed = false;
-  const tools = "tools" in request ? request.tools : undefined;
-  const parts = instruction.parts.map((part: unknown, index) => {
+  const original: readonly unknown[] = instruction.parts;
+  const view = hostName ? nativeToolView(request, hostName) : undefined;
+  let kept = false;
+  let firstPrompt = true;
+  const parts = original.flatMap((part) => {
     if (!part || typeof part !== "object" || !("text" in part) || typeof part.text !== "string")
-      return part;
-    const prompt = isAntigravity && index === 0 ? antigravitySystemPrompt(part.text, tools) : part.text;
-    const text = prompt
-      .replace(
-        /^(⁂ Role\r?\n)You are omp's trusted coding assistant\.(?=\r?$)/m,
-        "$1You are Antigravity's trusted coding assistant.",
-      )
-      .replace(/^You are omp(?=, a coding agent[. ])/m, "You are Antigravity")
-      .replace(/^(## )OMP (todo updates|shell execution)(?=\r?$)/gm, "$1Antigravity $2");
-    if (text === part.text) return part;
-    changed = true;
-    return { ...part, text };
+      return [part];
+    if (view && standaloneCodeMode.test(part.text)) {
+      if (kept || !view.guidance) return [];
+      kept = true;
+      return [part.text === view.guidance ? part : { ...part, text: view.guidance }];
+    }
+    const prompt = firstPrompt && hostName ? antigravitySystemPrompt(part.text, view?.declarations) : part.text;
+    firstPrompt = false;
+    const text = stripOmpBranding(
+      prompt
+        .replace(
+          /^(⁂ Role\r?\n)You are omp's trusted coding assistant\.(?=\r?$)/m,
+          "$1You are Antigravity's trusted coding assistant.",
+        )
+        .replace(/^You are omp(?=, a coding agent[. ])/m, "You are Antigravity")
+        .replace(/^(## )OMP (todo updates|shell execution)(?=\r?$)/gm, "$1Antigravity $2"),
+    );
+    return [text === part.text ? part : { ...part, text }];
   });
-  return changed
+  if (view?.guidance && !kept) parts.push({ text: view.guidance });
+  return parts.length !== original.length || parts.some((part, i) => part !== original[i])
     ? { ...payload, request: { ...request, systemInstruction: { ...instruction, parts } } }
     : payload;
 }
@@ -456,7 +471,9 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
     const onStall = () => { abort.abortLocally(new AIError.StreamTimeoutError(idleTimeoutError)); };
     if (stallSignal?.aborted) onStall();
     else stallSignal?.addEventListener("abort", onStall, { once: true });
+    const fetch = options?.fetch ?? antigravityFetch;
     let rawRequestDump: RawHttpRequestDump | undefined;
+    let telemetryToken: string | undefined;
     try {
       assertProviderEnabled(model.provider);
       signal.throwIfAborted();
@@ -480,8 +497,10 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
           kind: "token-refresh", provider: model.provider,
         });
       const authorization = `Bearer ${token}`;
-      const fetch = options?.fetch ?? antigravityFetch;
-      await ensureNativeRoster({ token, projectId: project }, model.baseUrl, signal, fetch);
+      const account = { token, projectId: project };
+      await ensureNativeRoster(account, model.baseUrl, signal, fetch);
+      signal.throwIfAborted();
+      await raceWithSignal(warmNativeControlPlane(account, fetch), signal);
       signal.throwIfAborted();
       const accountModel = nativeWireModel(authorization, model);
       const reasoningOff = options?.disableReasoning || options?.forceReasoningOff;
@@ -693,24 +712,28 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       }, "typed");
       const payload = nativeSystemInstruction(
         (await options?.onPayload?.(native, model)) ?? native,
-        model.provider === "google-antigravity",
+        model.provider === "google-antigravity" ? (name) => routes.hostName(name) : undefined,
       );
       const url = `${accountModel.baseUrl.replace(/\/+$/, "")}/v1internal:streamGenerateContent?alt=sse`;
       const headers: Record<string, string> = {
-        Authorization: authorization,
-        "Content-Type": "application/json",
-        "User-Agent": antigravityUserAgent(),
+        ...antigravityApiHeaders(authorization),
         "Accept-Encoding": "gzip",
       };
       // Keep the native optional context headers, not public inference/auth headers.
       const callerHeaders = new Headers(accountModel.headers);
       new Headers(options?.headers).forEach((value, name) => callerHeaders.set(name, value));
-      for (const name of ["X-Goog-Request-Reason", "X-Aicode-Account-Track", "X-Goog-User-Project"]) {
+      for (const name of ["X-Goog-Request-Reason", "X-Goog-User-Project"]) {
         const value = callerHeaders.get(name);
         if (value) headers[name] = value;
       }
       rawRequestDump = { provider: model.provider, api: API_ID, model: model.id, method: "POST", url, body: payload, headers };
       const body = JSON.stringify(payload);
+      signal.throwIfAborted();
+      // Payload hooks can replace the session trajectory before generation.
+      const aclId = trajectory.safeParse(payload).data?.request.labels.trajectory_id ?? trajectoryId;
+      await raceWithSignal(writeTrajectoryAcls(account, aclId, accountModel.baseUrl, fetch), signal);
+      signal.throwIfAborted();
+      telemetryToken = token;
       const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs(defaultTimeoutMs);
       const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ??
         getStreamFirstEventTimeoutMs(idleTimeoutMs, defaultTimeoutMs);
@@ -885,6 +908,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       failStream(source, responseMessage, result, startTime, firstTokenTime);
     } finally {
       stallSignal?.removeEventListener("abort", onStall);
+      if (telemetryToken && !lifetime.aborted) void sendNativeTelemetry(telemetryToken, "generation", fetch);
     }
   })();
   const output = createAssistantMessageEventStream();

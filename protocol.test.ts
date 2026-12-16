@@ -6,7 +6,9 @@ import { nativeAgentRequest, type ProtocolContext } from "./protocol";
 import { envelope, json, nativeWireRequest } from "./wire";
 import { rememberNativeModels } from "./native-models";
 import { antigravityUserAgent } from "./auth";
+import { fixtureFetch, loopbackJson } from "./extension-fixture";
 import { API_ID, streamAntigravity } from "./stream";
+import { antigravityFetch } from "./transport";
 
 afterEach(() => {
   unregisterOAuthProvider("google-antigravity");
@@ -402,85 +404,104 @@ test("keeps schema definitions and references named __proto__ on the wire", () =
 });
 
 test("sends the audited native identity and agent envelope on an actual HTTP request", async () => {
-  let payloadHook: unknown;
-  let shutdown: unknown;
-  antigravityExtension({
-    async setModel() {
-      return true;
-    },
-    on(event, handler) {
-      if (event === "before_provider_request") payloadHook = handler;
-      if (event === "session_shutdown") shutdown = handler;
-    },
-    registerProvider(id, config) {
-      registerOAuthProvider({ id, ...config.oauth });
-    },
-  });
-  let headers = new Headers();
-  let body: unknown;
-  const server = Bun.serve({
-    port: 0,
-    async fetch(request) {
-      headers = request.headers;
-      body = await request.json();
-      return new Response(
-        'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}}\n\n',
-        { headers: { "Content-Type": "text/event-stream" } },
-      );
-    },
-  });
+  const originalGzipMinimum = process.env.AGY_GZIP_REQUEST_MIN_BYTES;
   try {
-    const model = buildModel({
-      provider: "google-antigravity",
-      api: API_ID,
-      id: "gemini-3.8-flash",
-      name: "Gemini 3.8 Flash",
-      baseUrl: server.url.origin,
-      reasoning: false,
-      input: ["text"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 1_000_000,
-      maxTokens: 65536,
-    });
-    const context: ProtocolContext = {
-      model,
-      sessionManager: { getSessionId: () => "http-session", getBranch: () => [] },
-    };
-    rememberNativeModels("Bearer local-test-token", {
-      models: {
-        "gemini-3.8-flash": { model: "MODEL_PLACEHOLDER_M320", maxOutputTokens: 65536 },
+    delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+    let headers = new Headers();
+    let body: unknown;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        headers = request.headers;
+        body = await loopbackJson(request);
+        return new Response(
+          'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}}\n\n',
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
       },
-    }, model.baseUrl);
-    const stream = streamAntigravity(
-      model,
-      { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] },
-      {
-        apiKey: JSON.stringify({ token: "local-test-token", projectId: "test-project" }),
-        onPayload: (payload) => {
-          if (typeof payloadHook !== "function") throw new Error("Missing provider request hook");
-          return payloadHook({ payload }, context);
+    });
+    let shutdown: unknown;
+    try {
+      let payloadHook: unknown;
+      antigravityExtension({
+        async setModel() {
+          return true;
         },
-      },
-    );
-    for await (const event of stream) {
-      if (event.type === "error") throw new Error(event.error.errorMessage);
+        on(event, handler) {
+          if (event === "before_provider_request") payloadHook = handler;
+          if (event === "session_shutdown") shutdown = handler;
+        },
+        registerProvider(id, config) {
+          registerOAuthProvider({ id, ...config.oauth });
+        },
+      });
+      const model = buildModel({
+        provider: "google-antigravity",
+        api: API_ID,
+        id: "gemini-3.8-flash",
+        name: "Gemini 3.8 Flash",
+        baseUrl: server.url.origin,
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1_000_000,
+        maxTokens: 65536,
+      });
+      const context: ProtocolContext = {
+        model,
+        sessionManager: { getSessionId: () => "http-session", getBranch: () => [] },
+      };
+      rememberNativeModels("Bearer local-test-token", {
+        models: {
+          "gemini-3.8-flash": { model: "MODEL_PLACEHOLDER_M320", maxOutputTokens: 65536 },
+        },
+      }, model.baseUrl);
+      const stream = streamAntigravity(
+        model,
+        { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] },
+        {
+          apiKey: JSON.stringify({ token: "local-test-token", projectId: "test-project" }),
+          fetch: fixtureFetch({
+            tokens: ["local-test-token"],
+            baseUrl: server.url.origin,
+            receive(input, init) {
+              const direct = { ...init, proxy: false as const };
+              return antigravityFetch(input, direct);
+            },
+          }),
+          onPayload: (payload) => {
+            if (typeof payloadHook !== "function") throw new Error("Missing provider request hook");
+            return payloadHook({ payload }, context);
+          },
+        },
+      );
+      for await (const event of stream) {
+        if (event.type === "error") throw new Error(event.error.errorMessage);
+      }
+      expect(headers.get("user-agent")).toBe(antigravityUserAgent());
+      expect(headers.has("accept")).toBe(false);
+      expect(headers.has("anthropic-beta")).toBe(false);
+      expect(body).toMatchObject({
+        requestType: "agent",
+        request: {
+          sessionId: "-3750763034362895579",
+          labels: { cascade_id: "http-session" },
+          generationConfig: { maxOutputTokens: 65536, thinkingConfig: { thinkingBudget: 0 } },
+        },
+      });
+    } finally {
+      try {
+        if (typeof shutdown === "function") shutdown({}, {
+          model: undefined,
+          abort() { throw new Error("Unexpected agent abort without a selected model"); },
+        });
+      } finally {
+        await server.stop(true);
+      }
     }
-    expect(headers.get("user-agent")).toBe(antigravityUserAgent());
-    expect(headers.has("accept")).toBe(false);
-    expect(headers.has("anthropic-beta")).toBe(false);
-    expect(body).toMatchObject({
-      requestType: "agent",
-      request: {
-        sessionId: "-3750763034362895579",
-        labels: { cascade_id: "http-session" },
-        generationConfig: { maxOutputTokens: 65536, thinkingConfig: { thinkingBudget: 0 } },
-      },
-    });
   } finally {
-    if (typeof shutdown === "function") shutdown({}, {
-      model: undefined,
-      abort() { throw new Error("Unexpected agent abort without a selected model"); },
-    });
-    await server.stop(true);
+    if (originalGzipMinimum === undefined) delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+    else process.env.AGY_GZIP_REQUEST_MIN_BYTES = originalGzipMinimum;
   }
 });

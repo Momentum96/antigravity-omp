@@ -7,7 +7,7 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { mock } from "node:test";
 import { scheduler, setImmediate } from "node:timers/promises";
 import { antigravityUserAgent, CCPA_ENDPOINT } from "./auth";
-import { fixtureRoster, loadExtension } from "./extension-fixture";
+import { fixtureFetch, fixtureRoster, loadExtension, loopbackJson } from "./extension-fixture";
 import { clearNativeModels, discoverNativeModels, ensureNativeRoster, rememberNativeModels } from "./native-models";
 import { antigravityFetch, closeAntigravityTransport } from "./transport";
 import { envelope } from "./wire";
@@ -69,7 +69,7 @@ async function loopbackStream(
         url.search !== "?alt=sse"
       )
         return new Response(null, { status: 404 });
-      requests.push({ headers: request.headers, body: await request.json() });
+      requests.push({ headers: request.headers, body: await loopbackJson(request) });
       return respond(requests.length);
     },
   });
@@ -92,13 +92,14 @@ async function loopbackStream(
         "X-Session-Id": "foreign-session",
         ...options.headers,
       },
-      async fetch(input, init) {
-        const url = new URL(input instanceof Request ? input.url : input);
-        if (url.origin !== origin)
-          throw new TypeError("Stream fixture requires its loopback origin");
-        const localOptions: BunFetchRequestInit = { ...init, proxy: false, redirect: "error" };
-        return antigravityFetch(url, localOptions);
-      },
+      fetch: fixtureFetch({
+        tokens: [token],
+        baseUrl: origin,
+        async receive(input, init) {
+          const localOptions: BunFetchRequestInit = { ...init, proxy: false, redirect: "error" };
+          return antigravityFetch(input, localOptions);
+        },
+      }),
     },
   );
   return {
@@ -149,7 +150,7 @@ test("streams CCPA through the public SDK and preserves segmented generation ide
     onSseEvent: (event) => { frames.push(event.data); },
     headers: {
       "X-Goog-Request-Reason": "local-context",
-      "X-Aicode-Account-Track": "consumer",
+      "X-Aicode-Account-Track": "caller-track",
       "X-Goog-User-Project": "local-fixture",
     },
   });
@@ -199,10 +200,11 @@ test.each([undefined, {
   "X-Goog-Request-Reason": "",
   "X-Aicode-Account-Track": "",
   "X-Goog-User-Project": "",
-}])("omits absent or empty optional native context headers: %j", async (headers) => {
+}])("always sends the native account track and omits other absent or empty context headers: %j", async (headers) => {
   await using fixture = await loopbackStream(() => eventStream(frame("OK", true)), headers ? { headers } : {});
   expect((await fixture.stream.result()).stopReason).toBe("stop");
-  for (const name of ["x-goog-request-reason", "x-aicode-account-track", "x-goog-user-project"])
+  expect(fixture.requests[0]?.headers.get("x-aicode-account-track")).toBe("consumer");
+  for (const name of ["x-goog-request-reason", "x-goog-user-project"])
     expect(fixture.requests[0]?.headers.has(name)).toBe(false);
 });
 
@@ -214,9 +216,9 @@ test("sends the native agent request type through public streamSimple without a 
   expect(fixture.requests[0]?.body).toHaveProperty("requestType", "agent");
 });
 
-test("inherits allowlisted model headers with case-insensitive per-call overrides", async () => {
+test("allows case-insensitive context overrides but keeps the native account track", async () => {
   await using fixture = await loopbackStream(() => eventStream(frame("OK", true)), {
-    headers: { "x-goog-request-reason": "per-call", "x-aicode-account-track": "" },
+    headers: { "x-goog-request-reason": "per-call" },
   }, {
     "X-Goog-User-Project": "model-project",
     "X-Goog-Request-Reason": "model-reason",
@@ -229,7 +231,7 @@ test("inherits allowlisted model headers with case-insensitive per-call override
   const headers = fixture.requests[0]?.headers;
   expect(headers?.get("x-goog-user-project")).toBe("model-project");
   expect(headers?.get("x-goog-request-reason")).toBe("per-call");
-  expect(headers?.has("x-aicode-account-track")).toBe(false);
+  expect(headers?.get("x-aicode-account-track")).toBe("consumer");
   expect(headers?.get("authorization")).toBe(`Bearer ${token}`);
   for (const name of ["cookie", "x-api-key", "x-goog-api-key", "x-goog-api-client", "x-session-id"])
     expect(headers?.has(name)).toBe(false);
@@ -568,17 +570,20 @@ test.each([
       if (error) retryStatuses.push(errorStatus(error));
       return JSON.stringify({ token: error ? recoveredToken : refusedToken, projectId: "local-project" });
     },
-    async fetch(input, init) {
-      const url = new URL(input instanceof Request ? input.url : input);
-      const authorization = new Headers(init?.headers).get("authorization");
-      requests.push(`${authorization} ${url.pathname}`);
-      if (authorization === `Bearer ${refusedToken}` && url.pathname === refusedPath)
-        return brokenAuthResponse(status);
-      if (authorization !== `Bearer ${recoveredToken}`) throw new Error("Unexpected recovery credential");
-      if (url.pathname === rosterPath) return Response.json(fixtureRoster);
-      if (url.pathname === generationPath) return eventStream(frame("OK", true));
-      throw new Error(`Unexpected recovery path: ${url.pathname}`);
-    },
+    fetch: fixtureFetch({
+      tokens: [refusedToken, recoveredToken],
+      async receive(input, init) {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const authorization = new Headers(init?.headers).get("authorization");
+        requests.push(`${authorization} ${url.pathname}`);
+        if (authorization === `Bearer ${refusedToken}` && url.pathname === refusedPath)
+          return brokenAuthResponse(status);
+        if (authorization !== `Bearer ${recoveredToken}`) throw new Error("Unexpected recovery credential");
+        if (url.pathname === rosterPath) return Response.json(fixtureRoster);
+        if (url.pathname === generationPath) return eventStream(frame("OK", true));
+        throw new Error(`Unexpected recovery path: ${url.pathname}`);
+      },
+    }),
   });
   const { stopReason, content } = await stream.result();
   expect({ stopReason, content, retryStatuses, requests }).toEqual({
@@ -599,23 +604,26 @@ test.each([rosterPath, generationPath])("keeps caller abort separate while readi
   const abort = new AbortController();
   const reading = Promise.withResolvers<void>();
   const retry = spyOn({ resolve: (_error: unknown) => {} }, "resolve");
+  const accountToken = path === generationPath ? "fixture-account-token" : "cold-aborted-token";
   const stream = streamSimple(model, { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] }, {
     signal: abort.signal,
     apiKey: ({ error }) => {
       if (error) retry(error);
-      const token = path === generationPath ? "fixture-account-token" : "cold-aborted-token";
-      return JSON.stringify({ token, projectId: "local-project" });
+      return JSON.stringify({ token: accountToken, projectId: "local-project" });
     },
-    async fetch(input, init) {
-      const url = new URL(input instanceof Request ? input.url : input);
-      expect(url.pathname).toBe(path);
-      const requestSignal = init?.signal;
-      if (!requestSignal) throw new TypeError("Missing request signal");
-      return authResponse(401, (body) => {
-        requestSignal.addEventListener("abort", () => { body.error(requestSignal.reason); }, { once: true });
-        reading.resolve();
-      });
-    },
+    fetch: fixtureFetch({
+      tokens: [accountToken],
+      async receive(input, init) {
+        const url = new URL(input instanceof Request ? input.url : input);
+        expect(url.pathname).toBe(path);
+        const requestSignal = init?.signal;
+        if (!requestSignal) throw new TypeError("Missing request signal");
+        return authResponse(401, (body) => {
+          requestSignal.addEventListener("abort", () => { body.error(requestSignal.reason); }, { once: true });
+          reading.resolve();
+        });
+      },
+    }),
   });
   await reading.promise;
   abort.abort(new Error("Cancelled diagnostic read"));
@@ -658,12 +666,15 @@ test.each([
       ...options,
       apiKey: JSON.stringify({ token: "fixture-account-token", projectId: "fixture-project" }),
       signal: abort.signal,
-      async fetch(input) {
-        const url = new URL(input instanceof Request ? input.url : input);
-        expect(url.pathname).toBe(generationPath);
-        // Return headers immediately and wait for a consumer read before advancing the clock.
-        return eventStream(new ReadableStream<Uint8Array>({ pull: bodyReady.resolve }, { highWaterMark: 0 }));
-      },
+      fetch: fixtureFetch({
+        tokens: ["fixture-account-token"],
+        async receive(input) {
+          const url = new URL(input instanceof Request ? input.url : input);
+          expect(url.pathname).toBe(generationPath);
+          // Return headers immediately and wait for a consumer read before advancing the clock.
+          return eventStream(new ReadableStream<Uint8Array>({ pull: bodyReady.resolve }, { highWaterMark: 0 }));
+        },
+      }),
     });
     try {
       const body = await Promise.race([

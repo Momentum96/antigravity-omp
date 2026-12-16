@@ -18,6 +18,7 @@ test("reads grouped quota separately for each OAuth account over the CCPA endpoi
       requests.push([
         new URL(request.url).pathname, request.method, await request.json(), authorization,
         request.headers.get("User-Agent"), request.headers.get("Content-Type"),
+        request.headers.get("X-Aicode-Account-Track"),
       ]);
       if (authorization === "Bearer denied-token") return new Response(null, { status: 403 });
       if (authorization === "Bearer empty-token") return Response.json({ buckets: [] });
@@ -78,7 +79,7 @@ test("reads grouped quota separately for each OAuth account over the CCPA endpoi
   for (const id of ["first", "second", "denied", "empty", "limited"]) {
     expect(requests).toContainEqual([
       "/ccpa/v1internal:retrieveUserQuotaSummary", "POST", { project: `${id}-project` }, `Bearer ${id}-token`,
-      antigravityUserAgent(), "application/json",
+      antigravityUserAgent(), "application/json", "consumer",
     ]);
   }
   const { results: [first, second, denied, empty, limited, unprovisioned, aborted], throttles } = JSON.parse(stdout);
