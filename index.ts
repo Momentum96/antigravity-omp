@@ -6,8 +6,10 @@ import { z } from "zod";
 import { antigravityOAuth, CCPA_ENDPOINT, isAntigravityTokenRequest, isAntigravityUserinfoRequest, PROVIDER_ID } from "./auth";
 import { clearNativeControlState, type NativeControlCredentials, type NativeControlEvent, warmNativeControlPlane } from "./native-control";
 import { tokenExpiryMs } from "./native-config-store";
-import { clearNativeModels, discoverNativeModels, type NativeModelSpec } from "./native-models";
+import { clearNativeModels, discoverNativeModels, nativeModelDetails, type NativeModelSpec } from "./native-models";
 import { sendNativeTelemetry } from "./native-telemetry";
+import { createNativeTelemetryContext } from "./native-telemetry-context";
+import { accountProfileKey } from "./native-wire-identity";
 import { nativeAgentRequest, type ProtocolContext } from "./protocol";
 import { API_ID, streamAntigravity } from "./stream";
 import { antigravityFetch, ccpaOperation, closeAntigravityTransport, getAntigravityTransportSignal } from "./transport";
@@ -22,12 +24,11 @@ const apiKey = z.object({
   expires: z.number().optional(),
 });
 
-function discoveryExpiry(key: string): number | undefined {
+function discoveryCredentials(key: string): z.infer<typeof apiKey> | undefined {
   // OAuthAccess exposes the deadline only through the provider's serialized key.
   if (!key.trimStart().startsWith("{")) return undefined;
   try {
-    const parsed = apiKey.safeParse(JSON.parse(key)).data;
-    return tokenExpiryMs(parsed?.expiresAt ?? parsed?.expires);
+    return apiKey.safeParse(JSON.parse(key)).data;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     return undefined;
@@ -111,28 +112,56 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     // ModelRegistry only passes its preferred key to custom managers. Once it
     // supplies the session context, resolve every signed-in account instead.
     const accountSource = auth;
-    const accounts: (NativeControlCredentials & { account: string | undefined })[] = [];
+    const accounts: (NativeControlCredentials & { account: string | undefined; profileKey: string })[] = [];
     for (const result of (await accountSource?.accessAll(PROVIDER_ID)) ?? []) {
       // Do not replace an authoritative catalog with a partial account union.
       if (!result.ok) throw new Error("Could not resolve all Antigravity discovery accounts.");
+      const credentials = discoveryCredentials(result.apiKey);
       accounts.push({
         token: result.accessToken, projectId: result.projectId, account: oauthAccountKey(result),
-        expiresAt: discoveryExpiry(result.apiKey),
+        profileKey: accountProfileKey({
+          accountId: credentials?.accountId || result.accountId,
+          email: credentials?.email || result.email,
+          credentialId: result.credentialId,
+          token: result.accessToken,
+        }),
+        expiresAt: tokenExpiryMs(credentials?.expiresAt ?? credentials?.expires),
       });
     }
     if (key && accounts.length === 0) {
       const { token, projectId, accountId, email, expiresAt, expires } = apiKey.parse(JSON.parse(key));
-      accounts.push({ token, projectId, account: accountId ?? email ?? projectId, expiresAt: tokenExpiryMs(expiresAt ?? expires) });
+      accounts.push({
+        token, projectId, account: accountId ?? email ?? projectId,
+        profileKey: accountProfileKey({ accountId, email, token }),
+        expiresAt: tokenExpiryMs(expiresAt ?? expires),
+      });
     }
     if (released) return [];
     const activeFetch = globalThis.fetch;
     const rosters = await Promise.all(accounts.map(async (account) => {
       const roster = { account: account.account, models: await discoverNativeModels(account) };
-      if (released || !account.projectId || !roster.models.length) return roster;
+      const first = roster.models[0];
+      if (released || !account.projectId || !first) return roster;
+      const model = first.requestModelId ?? first.id;
+      const modelEnum = nativeModelDetails(account, model).model;
       const lifetime = getAntigravityTransportSignal();
       const events: NativeControlEvent[] = [];
+      const startedAt = Date.now();
       await warmNativeControlPlane(account, activeFetch, (event) => events.push(event));
-      if (events.length && !lifetime.aborted) void sendNativeTelemetry(account.token, "startup", activeFetch);
+      const endedAt = Date.now();
+      if (events.length && !lifetime.aborted) {
+        const context = createNativeTelemetryContext({
+          accountKey: account.profileKey,
+          model,
+          modelName: first.name,
+          modelEnum,
+          startedAt,
+          endedAt,
+          durationMs: Math.max(0, endedAt - startedAt),
+          outcome: "success",
+        });
+        void sendNativeTelemetry(account.token, "startup", activeFetch, context);
+      }
       return roster;
     }));
     const union = new Map<string, NativeModelSpec>();

@@ -1,5 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { z } from "zod";
+import { NATIVE_EMPTY_SESSION_ID, outboundWireUuid } from "./native-wire-identity";
 import { envelope } from "./wire";
 
 export interface ProtocolContext {
@@ -27,13 +29,24 @@ export function nativeAgentRequest(payload: unknown, context: ProtocolContext): 
   }
   const parsed = envelope.parse(payload);
   const requestId = parsed.requestId.split("/");
-  const cascadeId = context.sessionManager.getSessionId();
-  requestId[1] = cascadeId;
+  const rawCascadeId = context.sessionManager.getSessionId();
+  const cascadeId = outboundWireUuid(rawCascadeId, "cascade");
   const labels: Record<string, string> = { ...parsed.request.labels, cascade_id: cascadeId };
-  // Primary CLI conversations use their cascade as the root. Preserve an
-  // explicit parent root when this is a child conversation.
-  if (!labels.root_cascade_id || labels.root_cascade_id === parsed.request.labels.cascade_id)
+  const root = labels.root_cascade_id;
+  const previousCascade = parsed.request.labels.cascade_id;
+  // UUID shape alone isn't provenance: a host parent may itself be a v4.
+  const replay = previousCascade === cascadeId && requestId[1] === cascadeId;
+  if (!root || root === previousCascade || root === rawCascadeId || root === cascadeId)
     labels.root_cascade_id = cascadeId;
+  else if (!replay || !z.uuidv4().safeParse(root).success)
+    labels.root_cascade_id = outboundWireUuid(root, "cascade");
+  requestId[1] = cascadeId;
+  const previousTrajectory = requestId[3];
+  if (labels.trajectory_id && previousTrajectory && previousTrajectory !== labels.trajectory_id) {
+    requestId[3] = labels.trajectory_id;
+    if (labels.request_id?.startsWith(`${previousTrajectory}-`))
+      labels.request_id = labels.trajectory_id + labels.request_id.slice(previousTrajectory.length);
+  }
   let usedClaude = labels.used_claude === "true";
   let usedClaudeConservative = labels.used_claude_conservative === "true";
   let usedNonGemini = labels.used_non_gemini_model === "true";
@@ -50,7 +63,7 @@ export function nativeAgentRequest(payload: unknown, context: ProtocolContext): 
   labels.used_non_gemini_model = String(usedNonGemini);
   // The CCPA agent adapter hashes an empty session-source slot with FNV-1a.
   // Confirmed in both Gemini and Claude agy 1.5.6 request captures.
-  const sessionId = BigInt.asIntN(64, 0xcbf29ce484222325n).toString();
+  const sessionId = NATIVE_EMPTY_SESSION_ID;
   return {
     ...parsed,
     requestId: requestId.join("/"),

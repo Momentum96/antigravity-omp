@@ -1,4 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import antigravityExtension from "./index";
@@ -9,9 +12,90 @@ import { antigravityUserAgent } from "./auth";
 import { fixtureFetch, loopbackJson } from "./extension-fixture";
 import { API_ID, streamAntigravity } from "./stream";
 import { antigravityFetch } from "./transport";
+import { accountProfileKey, getInstallationIdentity, outboundWireUuid } from "./native-wire-identity";
 
 afterEach(() => {
   unregisterOAuthProvider("google-antigravity");
+});
+
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+test("keeps a child cascade and its parent private and stable when the hook runs twice", () => {
+  const session = "01946071-a493-7ddf-868c-f90e127579bc";
+  const parent = "df5cf718-cb40-4df4-882d-f6326ce44342";
+  const trajectory = "cd1f7145-5919-44ad-84f8-6a95a3589f36";
+  const context: ProtocolContext = {
+    model: buildModel({
+      provider: "google-antigravity", api: API_ID, id: "gemini-3.8-flash", name: "Flash",
+      baseUrl: "https://daily-cloudcode-pa.googleapis.com", input: ["text"],
+      contextWindow: 1_000_000, maxTokens: 65536, reasoning: false,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }),
+    sessionManager: { getSessionId: () => session, getBranch: () => [] },
+  };
+  const first = envelope.parse(nativeAgentRequest({
+    project: "p", model: "gemini-3.8-flash", requestId: `agent/${session}/123/original/3`,
+    request: {
+      sessionId: session,
+      labels: {
+        cascade_id: session, root_cascade_id: parent,
+        trajectory_id: trajectory, request_id: "original-2",
+      },
+    },
+  }, context));
+  const cascade = outboundWireUuid(session);
+  const root = outboundWireUuid(parent);
+  expect(cascade).toMatch(uuidV4);
+  expect(root).toMatch(uuidV4);
+  expect(root).not.toBe(cascade);
+  expect(outboundWireUuid(session, "request")).not.toBe(cascade);
+  expect(first.request.labels).toMatchObject({
+    cascade_id: cascade, root_cascade_id: root, trajectory_id: trajectory, request_id: `${trajectory}-2`,
+  });
+  expect(first.requestId).toBe(`agent/${cascade}/123/${trajectory}/3`);
+  expect(JSON.stringify(first)).not.toContain(session);
+  expect(JSON.stringify(first)).not.toContain(parent);
+  expect(nativeAgentRequest(structuredClone(first), context)).toEqual(first);
+});
+
+test("reloads private installation identities independently of credential refresh", () => {
+  const directory = mkdtempSync(join(tmpdir(), "agy-identity-"));
+  const previous = process.env.AGY_OMP_TELEMETRY_IDENTITY;
+  const path = join(directory, "identity.json");
+  try {
+    process.env.AGY_OMP_TELEMETRY_IDENTITY = path;
+    const email = "Example@invalid.test";
+    const token = "test-access-token";
+    const key = accountProfileKey({ email, token });
+    const other = accountProfileKey({ token });
+    const first = getInstallationIdentity(key);
+    const second = getInstallationIdentity(other);
+    const cascade = outboundWireUuid("example");
+    for (const field of ["machineId", "installationId", "ideInstallationId"] as const) {
+      expect(first[field]).toMatch(uuidV4);
+      expect(second[field]).toMatch(uuidV4);
+      expect(first[field]).not.toBe(second[field]);
+    }
+    process.env.AGY_OMP_TELEMETRY_IDENTITY = join(directory, "other.json");
+    expect(outboundWireUuid("example")).not.toBe(cascade);
+    process.env.AGY_OMP_TELEMETRY_IDENTITY = path;
+    expect(outboundWireUuid("example")).toBe(cascade);
+    expect(getInstallationIdentity(accountProfileKey({ email: email.toLowerCase(), token: "refreshed" }))).toEqual(first);
+    expect(getInstallationIdentity(other)).toEqual(second);
+    for (const name of readdirSync(directory, { recursive: true, encoding: "utf8" })) {
+      const file = join(directory, name);
+      const stat = statSync(file);
+      if (!stat.isFile()) continue;
+      if (process.platform !== "win32") expect(stat.mode & 0o777).toBe(0o600);
+      const stored = `${name} ${readFileSync(file, "utf8")}`.toLowerCase();
+      expect(stored).not.toContain(email.toLowerCase());
+      expect(stored).not.toContain(token);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.AGY_OMP_TELEMETRY_IDENTITY;
+    else process.env.AGY_OMP_TELEMETRY_IDENTITY = previous;
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test.each([
@@ -116,15 +200,16 @@ test.each([
       "typed",
     );
 
+    const cascadeId = outboundWireUuid("cascade-id", "cascade");
     expect(wire).toMatchObject({
       requestType: "agent",
-      requestId: "agent/cascade-id/123456789/trajectory-id/3",
+      requestId: `agent/${cascadeId}/123456789/trajectory-id/3`,
       request: {
         sessionId: "-3750763034362895579",
         cacheControl: { mode: typeof wireLevel === "number" ? 2 : "EXPLICIT", ttl: "300s" },
         labels: {
-          cascade_id: "cascade-id",
-          root_cascade_id: "cascade-id",
+          cascade_id: cascadeId,
+          root_cascade_id: cascadeId,
           trajectory_id: "trajectory-id",
           request_id: "trajectory-id-1",
           last_step_index: "2",
@@ -486,7 +571,7 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
         requestType: "agent",
         request: {
           sessionId: "-3750763034362895579",
-          labels: { cascade_id: "http-session" },
+          labels: { cascade_id: outboundWireUuid("http-session", "cascade") },
           generationConfig: { maxOutputTokens: 65536, thinkingConfig: { thinkingBudget: 0 } },
         },
       });

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -63,11 +63,13 @@ import { tokenExpiryMs } from "./native-config-store";
 import { warmNativeControlPlane, writeTrajectoryAcls } from "./native-control";
 import { ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
 import { sendNativeTelemetry } from "./native-telemetry";
+import { createNativeTelemetryContext } from "./native-telemetry-context";
+import { accountProfileKey, NATIVE_EMPTY_SESSION_ID, outboundWireUuid } from "./native-wire-identity";
 import { agyIdentityBlock } from "./prompts/agy-identity";
 import { StreamingFunctionCalls } from "./streaming-function-calls";
 import { toolContracts } from "./tool-contracts";
 import { antigravityFetch, getAntigravityTransportSignal } from "./transport";
-import { json, nativeWireRequest, type envelope } from "./wire";
+import { envelope, json, nativeWireRequest } from "./wire";
 
 export const API_ID = "antigravity-cli";
 const identity = z.object({
@@ -79,8 +81,13 @@ const identity = z.object({
   expiresAt: z.number().optional(),
   expires: z.number().optional(),
 });
-const trajectory = z.object({
-  request: z.object({ labels: z.object({ trajectory_id: z.string().min(1) }) }),
+const wireIdentity = z.object({
+  requestId: z.string().optional(),
+  model: z.string().optional(),
+  request: z.object({
+    sessionId: z.string().optional(),
+    labels: z.record(z.string(), z.string()),
+  }),
 });
 type Part = { [name: string]: z.infer<typeof json> };
 const part = json.transform((value, ctx): Part => {
@@ -490,6 +497,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
   const cwd = options?.cwd ?? process.cwd();
   const source = createAssistantMessageEventStream();
   void (async () => {
+    const requestStartedAt = Date.now();
     const startTime = performance.now();
     let firstTokenTime: number | undefined;
     const responseMessage = createInitialAssistantMessage(API_ID, model.provider, model.id);
@@ -671,11 +679,13 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       }
       // A credential refresh can keep the same account; a retry can select a sibling.
       const accountId = credentials.data.accountId || options?.oauthIdentity?.accountId;
-      const owner = accountId ? { accountId }
-        : credentials.data.email ? { email: credentials.data.email }
-        : options?.credentialId !== undefined ? { credentialId: options.credentialId }
-        : { tokenHash: createHash("sha256").update(token).digest("hex") };
-      const session = requestState(options?.providerSessionState, JSON.stringify([project, owner]));
+      const profileKey = accountProfileKey({
+        accountId,
+        email: credentials.data.email,
+        credentialId: options?.credentialId,
+        token,
+      });
+      const session = requestState(options?.providerSessionState, JSON.stringify([project, profileKey]));
       const { agentId, trajectoryId, lastExecutionId } = session;
       const step = session.stepIndex = Math.max(context.messages.length, session.stepIndex + 1);
       const isClaude = accountModel.identity.class === "anthropic";
@@ -698,7 +708,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
           used_claude_conservative: String(isClaude),
           used_non_gemini_model: String(accountModel.identity.class !== "gemini"),
         },
-        sessionId: "-3750763034362895579", // FNV-1a of the native empty session-source slot.
+        sessionId: NATIVE_EMPTY_SESSION_ID,
         generationConfig: {
           ...(maxOutputTokens ? { maxOutputTokens } : {}),
           thinkingConfig,
@@ -746,7 +756,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         requestType: "agent",
         request,
       }, "typed");
-      const payload = nativeSystemInstruction(
+      let payload = nativeSystemInstruction(
         (await options?.onPayload?.(native, model)) ?? native,
         routes.skillAliases,
         model.provider === "google-antigravity" ? (name) => routes.hostName(name) : undefined,
@@ -763,10 +773,21 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         const value = callerHeaders.get(name);
         if (value) headers[name] = value;
       }
+      // Snapshot the hook's wire fields before any asynchronous work. Direct
+      // stream callers may not install the extension's session-label hook.
+      const finalEnvelope = wireIdentity.safeParse(payload).data;
+      const labels = finalEnvelope?.request.labels;
+      const parent = options?.parentSessionId;
+      if (parent && labels?.root_cascade_id === parent && payload && typeof payload === "object" &&
+        "request" in payload && payload.request && typeof payload.request === "object") {
+        payload = { ...payload, request: {
+          ...payload.request, labels: { ...labels, root_cascade_id: outboundWireUuid(parent) },
+        } };
+      }
       const body = JSON.stringify(payload);
       signal.throwIfAborted();
       // Payload hooks can replace the session trajectory before generation.
-      const aclId = trajectory.safeParse(payload).data?.request.labels.trajectory_id ?? trajectoryId;
+      const aclId = labels?.trajectory_id || trajectoryId;
       await raceWithSignal(writeTrajectoryAcls(account, aclId, accountModel.baseUrl, fetch), signal);
       signal.throwIfAborted();
       const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs(defaultTimeoutMs);
@@ -929,11 +950,35 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         responseMessage.content = [];
         responseMessage.usage = initialUsage;
         responseId = undefined;
+        firstTokenTime = undefined;
       }
       assertStreamSucceeded(responseMessage, model.provider, "output");
       session.lastExecutionId = responseId;
       finishStream(source, responseMessage, responseMessage.stopReason, startTime, firstTokenTime);
-      if (!signal.aborted) void sendNativeTelemetry(token, "generation", fetch);
+      if (!signal.aborted) {
+        const endedAt = Date.now();
+        const durationMs = Math.max(0, Math.round(performance.now() - startTime));
+        const firstTokenMs = firstTokenTime === undefined ? undefined : Math.max(0, Math.round(firstTokenTime - startTime));
+        const finalModel = finalEnvelope?.model || wireModelId;
+        const cascadeId = labels?.cascade_id || agentId;
+        const telemetry = createNativeTelemetryContext({
+          accountKey: profileKey,
+          cascadeId,
+          trajectoryId: aclId,
+          requestId: finalEnvelope?.requestId || native.requestId,
+          ...(responseId ? { responseId } : {}),
+          sessionId: finalEnvelope?.request.sessionId ?? NATIVE_EMPTY_SESSION_ID,
+          model: finalModel,
+          modelName: labels?.model_name || (finalModel === wireModelId ? accountModel.name : finalModel),
+          modelEnum: labels?.model_enum || (finalModel === wireModelId ? details.model : finalModel),
+          startedAt: requestStartedAt,
+          ...(firstTokenMs === undefined ? {} : { firstTokenAt: requestStartedAt + firstTokenMs, firstTokenMs }),
+          endedAt,
+          durationMs,
+          outcome: "success",
+        });
+        void sendNativeTelemetry(token, "generation", fetch, telemetry);
+      }
     } catch (error) {
       const result = await AIError.finalize(error, {
         api: API_ID,

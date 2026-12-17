@@ -1,17 +1,26 @@
-import { randomUUID } from "node:crypto";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { resolveNativeClientIdentity } from "./native-identity";
-import { nativeRuntimeFor } from "./native-control";
-import { CAPTURED_TELEMETRY, type CapturedTelemetryTemplate } from "./native-telemetry-capture";
+import { nativeRuntimeFor, type NativeRuntime } from "./native-control";
+import { CAPTURED_TELEMETRY } from "./native-telemetry-capture";
+import {
+  createNativeTelemetryContext,
+  type NativeTelemetryContext,
+  type NativeTelemetryPhase,
+} from "./native-telemetry-context";
+import { materializeTelemetry } from "./native-telemetry-materialize";
 
 const TELEMETRY_URL = "https://play.googleapis.com/log";
 const CLI_LOG_SOURCE = 2747;
 const UPLOAD_REPORT_LOG_SOURCE = 2992;
 const encoder = new TextEncoder();
 const os = process.platform === "win32" ? "windows" : process.platform;
-export type NativeTelemetryPhase = "startup" | "generation";
-const UUID_PATTERN = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
+export type { NativeTelemetryPhase };
+
+interface TelemetryResponse {
+  status: number;
+  wireBytes?: number;
+}
 
 function concat(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const size = parts.reduce((total, part) => total + part.length, 0);
@@ -82,7 +91,7 @@ async function postTelemetry(
   lifetime: AbortSignal,
   token: string | undefined,
   body: Uint8Array<ArrayBuffer>,
-): Promise<number | undefined> {
+): Promise<TelemetryResponse | undefined> {
   const headers: Record<string, string> = {
     "content-type": "application/octet-stream",
     "User-Agent": "Go-http-client/2.0",
@@ -93,8 +102,9 @@ async function postTelemetry(
   const options = { method: "POST", headers, body, http2: true, signal };
   try {
     const response = await fetcher(TELEMETRY_URL, options);
+    const wireBytes = (response as Response & { wireBytes?: number }).wireBytes;
     await response.body?.cancel();
-    return response.ok ? response.status : undefined;
+    return response.ok ? { status: response.status, ...(wireBytes === undefined ? {} : { wireBytes }) } : undefined;
   } catch {
     // Telemetry is best-effort and must never disturb generation.
     return undefined;
@@ -105,6 +115,7 @@ function uploadReport(
   start: number,
   end: number,
   rawBytes: number,
+  wireBytes: number,
   events: number,
   status: number,
 ): Uint8Array<ArrayBuffer> {
@@ -117,7 +128,7 @@ function uploadReport(
     fieldVarint(18, events),
     fieldVarint(19, end),
     fieldVarint(20, rawBytes),
-    fieldVarint(21, rawBytes),
+    fieldVarint(21, wireBytes),
     fieldVarint(22, 1),
   );
   const upload = concat(
@@ -134,55 +145,21 @@ function uploadReport(
   return batch(clientType, UPLOAD_REPORT_LOG_SOURCE, [event], end);
 }
 
-function readVarintAt(bytes: Uint8Array, offset: number): { value: bigint; length: number } | undefined {
-  let value = 0n;
-  for (let index = 0; index < 10; index++) {
-    const byte = bytes[offset + index];
-    if (byte === undefined) return undefined;
-    value |= BigInt(byte & 0x7f) << BigInt(index * 7);
-    if ((byte & 0x80) === 0) return { value, length: index + 1 };
-  }
-  return undefined;
-}
+const telemetryQueues = new WeakMap<NativeRuntime, Promise<void>>();
 
-function writeVarintAt(bytes: Uint8Array, offset: number, length: number, value: bigint): boolean {
-  if (value < 0n) return false;
-  let remaining = value;
-  for (let index = 0; index < length; index++) {
-    if (index === length - 1 && (remaining >> 7n) !== 0n) return false;
-    const continuation = index === length - 1 ? 0 : 0x80;
-    bytes[offset + index] = Number(remaining & 0x7fn) | continuation;
-    remaining >>= 7n;
-  }
-  return remaining === 0n;
-}
-
-function randomizeUuids(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-  const replacements = new Map<string, string>();
-  const text = Buffer.from(bytes).toString("latin1").replace(UUID_PATTERN, (old) => {
-    let replacement = replacements.get(old);
-    if (!replacement) {
-      replacement = randomUUID();
-      replacements.set(old, replacement);
-    }
-    return replacement;
+function enqueueTelemetry(runtime: NativeRuntime, task: () => Promise<void>): Promise<void> {
+  const previous = telemetryQueues.get(runtime) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  telemetryQueues.set(runtime, next);
+  return next.finally(() => {
+    if (telemetryQueues.get(runtime) === next) telemetryQueues.delete(runtime);
   });
-  return new Uint8Array(Buffer.from(text, "latin1"));
 }
 
-function materializeCapturedEvents(template: CapturedTelemetryTemplate, nowMs: number): Uint8Array<ArrayBuffer> {
-  const events = randomizeUuids(template.events);
-  const deltaMs = nowMs - template.maxTimeMs - 1 - Math.floor(Math.random() * 250);
-  for (const offset of template.millisecondOffsets) {
-    const current = readVarintAt(events, offset);
-    if (current) writeVarintAt(events, offset, current.length, current.value + BigInt(deltaMs));
-  }
-  const deltaUs = BigInt(deltaMs) * 1000n;
-  for (const offset of template.microsecondOffsets) {
-    const current = readVarintAt(events, offset);
-    if (current) writeVarintAt(events, offset, current.length, current.value + deltaUs);
-  }
-  return events;
+function wireArch(): string {
+  if (process.arch === "x64") return "amd64";
+  if (process.arch === "ia32") return "386";
+  return process.arch;
 }
 
 /** Send the captured native event content inside a dynamically matched Clearcut envelope. */
@@ -190,27 +167,40 @@ export async function sendNativeTelemetry(
   token: string,
   phase: NativeTelemetryPhase,
   fetcher?: FetchImpl,
+  context?: NativeTelemetryContext,
 ): Promise<void> {
-  try {
-    const runtime = nativeRuntimeFor(token);
-    if (!runtime) return;
-    const send = fetcher ?? runtime.fetcher;
-    const { version } = resolveNativeClientIdentity();
-    const template = CAPTURED_TELEMETRY[phase];
-    const start = Date.now();
-    const body = concat(
-      fieldBytes(1, clientInfo(version)),
-      fieldVarint(2, CLI_LOG_SOURCE),
-      materializeCapturedEvents(template, start),
-      fieldVarint(4, start),
-    );
-    const status = await postTelemetry(send, runtime.signal, token, body);
-    if (status === undefined || runtime.signal.aborted) return;
-    const end = Date.now();
-    const report = uploadReport(start, end, body.byteLength, template.eventCount, status);
-    await postTelemetry(send, runtime.signal, undefined, report);
-  } catch {
-    // This runs detached from discovery and generation. Never log credentials or captured data.
-    logger.warn("Antigravity telemetry preparation failed", { phase });
-  }
+  const runtime = nativeRuntimeFor(token);
+  if (!runtime) return;
+  await enqueueTelemetry(runtime, async () => {
+    try {
+      if (nativeRuntimeFor(token) !== runtime) return;
+      const effective = context ?? createNativeTelemetryContext({ tier: runtime.tier, region: runtime.region });
+      const resolved = effective.tier === undefined || effective.region === undefined
+        ? { ...effective, tier: effective.tier ?? runtime.tier, region: effective.region ?? runtime.region }
+        : effective;
+      const send = fetcher ?? runtime.fetcher;
+      const { version } = resolveNativeClientIdentity();
+      const start = Date.now();
+      const materialized = materializeTelemetry(phase, CAPTURED_TELEMETRY[phase], resolved, start, {
+        version,
+        os,
+        arch: wireArch(),
+      });
+      const body = concat(
+        fieldBytes(1, clientInfo(version)),
+        fieldVarint(2, CLI_LOG_SOURCE),
+        materialized.events,
+        fieldVarint(4, start),
+      );
+      const response = await postTelemetry(send, runtime.signal, token, body);
+      if (response === undefined || runtime.signal.aborted || nativeRuntimeFor(token) !== runtime) return;
+      const end = Date.now();
+      const report = uploadReport(start, end, body.byteLength, response.wireBytes ?? body.byteLength,
+        materialized.eventCount, response.status);
+      await postTelemetry(send, runtime.signal, undefined, report);
+    } catch {
+      // This runs detached from discovery and generation. Never log credentials or captured data.
+      logger.warn("Antigravity telemetry preparation failed", { phase });
+    }
+  });
 }

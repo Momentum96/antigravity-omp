@@ -21,6 +21,8 @@ const root = fileURLToPath(new URL(".", import.meta.url));
 const profileRoot = join(root, "native-tls-profile");
 const binaryName = process.platform === "win32" ? "antigravity-native-http.exe" : "antigravity-native-http";
 const goName = process.platform === "win32" ? "go.exe" : "go";
+const goOS = process.platform === "win32" ? "windows" : process.platform;
+const goArch = process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
 const pythonName = process.platform === "win32" ? "python.exe" : "python3";
 const TOOLCHAIN = "go1.27.5";
 const MANIFEST_VERSION = 1;
@@ -76,9 +78,56 @@ let codeKeyCache: CodeKeyCache | undefined;
 let activeManifest: BridgeManifest | undefined;
 const inFlightBuilds = new Map<string, Promise<string | undefined>>();
 let buildLifetime = new AbortController();
+let agyVersionProbe: { agy: BinaryIdentity; version: Promise<string | undefined> } | undefined;
 
-function requestedToolchainSelection(): string {
-  return process.env.PI_AGY_GO_TOOLCHAIN ?? TOOLCHAIN;
+async function readAgyGoVersion(agy: BinaryIdentity, signal: AbortSignal): Promise<string | undefined> {
+  const go = findGo();
+  if (!go) return undefined;
+  const result = await runSubprocess(go, ["version", "-m", agy.realPath], {
+    env: { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off" },
+    timeoutMs: GO_ENV_TIMEOUT_MS,
+    signal,
+  });
+  if (result.status !== 0) return undefined;
+  const prefix = agy.realPath + ": ";
+  if (!result.stdout.startsWith(prefix)) return undefined;
+  const match = /^(go1\.\d+(?:\.\d+|(?:rc|beta)\d+)?(?:-[\w.-]+)?)(?=\s|$)/.exec(result.stdout.slice(prefix.length));
+  return match?.[1];
+}
+
+function cachedGoToolchain(version: string): boolean {
+  const goPath = process.env.GOPATH?.split(delimiter)[0] || join(homedir(), "go");
+  const moduleCache = process.env.GOMODCACHE || join(goPath, "pkg", "mod");
+  const root = join(moduleCache, "golang.org", `toolchain@v0.0.1-${version}.${goOS}-${goArch}`);
+  return existsSync(join(root, "bin", goName));
+}
+
+async function selectedGoToolchain(
+  agy: BinaryIdentity,
+  verbose: boolean,
+  signal: AbortSignal,
+): Promise<GoToolchain | undefined> {
+  const override = process.env.PI_AGY_GO_TOOLCHAIN?.trim();
+  if (override) return resolveGoToolchain(verbose, override, signal);
+  // Bridge resolution runs on every request. Share the static probe, not the
+  // cache lookup: a matching compiler can be installed between requests.
+  if (!agyVersionProbe || !sameIdentity(agyVersionProbe.agy, agy)) {
+    agyVersionProbe = { agy, version: readAgyGoVersion(agy, signal) };
+  }
+  const probe = agyVersionProbe;
+  const agyGo = await probe.version;
+  if (!agyGo && agyVersionProbe === probe) agyVersionProbe = undefined;
+  if (signal.aborted) return undefined;
+  if (agyGo && agyGo !== TOOLCHAIN && cachedGoToolchain(agyGo)) {
+    const matching = await resolveGoToolchain(verbose, agyGo, signal);
+    if (signal.aborted) return undefined;
+    if (matching && `go${matching.goVersion}` === agyGo) return matching;
+  }
+  if (verbose && agyGo !== TOOLCHAIN) {
+    const reason = agyGo ? `Selected agy embeds ${agyGo}, unavailable locally` : "Could not determine agy's Go version";
+    console.error(`${reason}; falling back to ${TOOLCHAIN}.`);
+  }
+  return resolveGoToolchain(verbose, TOOLCHAIN, signal);
 }
 
 function findGo(): string | undefined {
@@ -298,15 +347,22 @@ async function resolveGoToolchain(
   selection: string,
   signal: AbortSignal,
 ): Promise<GoToolchain | undefined> {
-  const resolved = resolvedToolchains.get(selection);
-  if (resolved) return resolved;
-  const resolving = resolvingToolchains.get(selection);
+  const { PATH, GOROOT, GOMODCACHE, GOPATH, GOENV } = process.env;
+  const key = JSON.stringify([selection, PATH, GOROOT, GOMODCACHE, GOPATH, GOENV]);
+  const resolved = resolvedToolchains.get(key);
+  if (resolved && existsSync(join(resolved.sourceRoot, "bin", goName))) return resolved;
+  const resolving = resolvingToolchains.get(key);
   if (resolving) return resolving;
   let pending: Promise<GoToolchain | undefined>;
-  pending = resolveGoToolchainOnce(verbose, selection, signal).finally(() => {
-    if (resolvingToolchains.get(selection) === pending) resolvingToolchains.delete(selection);
-  });
-  resolvingToolchains.set(selection, pending);
+  pending = resolveGoToolchainOnce(verbose, selection, signal)
+    .then((toolchain) => {
+      if (toolchain && !signal.aborted) resolvedToolchains.set(key, toolchain);
+      return toolchain;
+    })
+    .finally(() => {
+      if (resolvingToolchains.get(key) === pending) resolvingToolchains.delete(key);
+    });
+  resolvingToolchains.set(key, pending);
   return pending;
 }
 
@@ -315,8 +371,6 @@ async function resolveGoToolchainOnce(
   selection: string,
   signal: AbortSignal,
 ): Promise<GoToolchain | undefined> {
-  const cached = resolvedToolchains.get(selection);
-  if (cached) return cached;
   const go = findGo();
   if (!go) {
     if (verbose) console.error("Go toolchain not found.");
@@ -325,6 +379,8 @@ async function resolveGoToolchainOnce(
   const toolchainEnv = {
     ...process.env,
     GOTOOLCHAIN: selection,
+    GOPROXY: "off",
+    GONOPROXY: "none",
   };
   const gorootResult = await runSubprocess(go, ["env", "GOROOT"], {
     env: toolchainEnv,
@@ -333,7 +389,7 @@ async function resolveGoToolchainOnce(
   });
   if (signal.aborted) return undefined;
   if (gorootResult.status !== 0) {
-    if (verbose) console.error(gorootResult.stderr.trim() || "Could not resolve Go 1.27.5 GOROOT.");
+    if (verbose) console.error(gorootResult.stderr.trim() || `Could not resolve GOROOT for ${selection}.`);
     return undefined;
   }
   const versionResult = await runSubprocess(go, ["env", "GOVERSION"], {
@@ -347,18 +403,16 @@ async function resolveGoToolchainOnce(
     return undefined;
   }
   const sourceRoot = gorootResult.stdout.trim();
-  if (!existsSync(join(sourceRoot, "bin", goName))) {
+  if (!sourceRoot || !existsSync(join(sourceRoot, "bin", goName))) {
     if (verbose) console.error(`Go toolchain at ${sourceRoot} has no ${goName} binary.`);
     return undefined;
   }
   if (signal.aborted) return undefined;
-  const toolchain: GoToolchain = {
+  return {
     sourceRoot,
     goVersion: versionResult.stdout.trim().replace(/^go/, ""),
     selection,
   };
-  resolvedToolchains.set(selection, toolchain);
-  return toolchain;
 }
 
 function currentCodeKey(toolchain: GoToolchain): string {
@@ -375,6 +429,7 @@ function currentCodeKey(toolchain: GoToolchain): string {
   const keyInputs = {
     toolchain: toolchain.selection,
     goVersion: toolchain.goVersion,
+    goRoot: toolchain.sourceRoot,
     platform: process.platform,
     arch: process.arch,
   };
@@ -481,8 +536,8 @@ async function performNativeHttpBuild(
               GOROOT: toolchain.sourceRoot,
               GOTOOLCHAIN: "local",
               GOMODCACHE: join(cacheRoot, "gomodcache"),
-              GOOS: process.platform === "win32" ? "windows" : process.platform,
-              GOARCH: process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch,
+              GOOS: goOS,
+              GOARCH: goArch,
               GOEXPERIMENT: "boringcrypto",
               CGO_ENABLED: cgoEnabled(),
               GOPROXY: "off",
@@ -551,19 +606,19 @@ export function buildNativeHttpBinary(verbose = false): Promise<string | undefin
 
 async function startNativeHttpBuild(verbose: boolean): Promise<string | undefined> {
   const signal = buildLifetime.signal;
-  const selection = requestedToolchainSelection();
   try {
-    if (!selectedAgyIdentity()) {
+    const agy = selectedAgyIdentity();
+    if (!agy) {
       if (verbose) console.error("No readable agy binary found for TLS profile extraction.");
       return undefined;
     }
     if (signal.aborted) return undefined;
-    const toolchain = await resolveGoToolchain(verbose, selection, signal);
+    const toolchain = await selectedGoToolchain(agy, verbose, signal);
     if (signal.aborted) return undefined;
     if (!toolchain) return undefined;
-    const agy = selectedAgyIdentity();
-    if (!agy) {
-      if (verbose) console.error("No readable agy binary found for TLS profile extraction.");
+    const current = selectedAgyIdentity();
+    if (!current || !sameIdentity(current, agy)) {
+      if (verbose) console.error("Selected agy binary changed during Go toolchain resolution.");
       return undefined;
     }
     const codeKey = currentCodeKey(toolchain);
@@ -587,6 +642,7 @@ export function cancelNativeHttpBuilds(): void {
   const previous = buildLifetime;
   buildLifetime = new AbortController();
   previous.abort();
+  agyVersionProbe = undefined;
   inFlightBuilds.clear();
   resolvingToolchains.clear();
 }

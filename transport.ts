@@ -27,6 +27,7 @@ interface BridgeResponseMeta {
   headers?: Array<[string, string]>;
   url?: string;
   redirected?: boolean;
+  wireBytes?: number;
   error?: BridgeErrorMeta;
 }
 
@@ -455,6 +456,9 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
   let meta: BridgeResponseMeta;
   try {
     meta = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as BridgeResponseMeta;
+    if (meta.wireBytes !== undefined && (!Number.isSafeInteger(meta.wireBytes) || meta.wireBytes < 0)) {
+      throw new TypeError("Invalid request byte count.");
+    }
   } catch {
     await local.body?.cancel();
     throw new Error("Antigravity Go bridge returned invalid response metadata.");
@@ -474,5 +478,6 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
   }
   Object.defineProperty(response, "url", { value: meta.url ?? url.href });
   Object.defineProperty(response, "redirected", { value: meta.redirected === true });
+  if (meta.wireBytes !== undefined) Object.defineProperty(response, "wireBytes", { value: meta.wireBytes });
   return response;
 };

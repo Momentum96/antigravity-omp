@@ -104,6 +104,7 @@ type responseMeta struct {
 	Headers    [][2]string  `json:"headers"`
 	URL        string       `json:"url"`
 	Redirected bool         `json:"redirected"`
+	WireBytes  int          `json:"wireBytes,omitempty"`
 	Error      *bridgeError `json:"error,omitempty"`
 }
 
@@ -478,7 +479,7 @@ func startRequest(ctx context.Context, spec requestSpec) (*responseMeta, io.Read
 		}
 	}
 	if (spec.Method != "POST" || !hasBody) && (spec.Method != "GET" || hasBody) {
-		return nil, nil, typeError("Antigravity transport requires a string POST body or a bodyless GET.")
+		return nil, nil, typeError("Antigravity transport requires a string/binary POST body or a bodyless GET.")
 	}
 
 	headers := normaliseHeaders(spec.Headers)
@@ -523,7 +524,6 @@ func startRequest(ctx context.Context, spec requestSpec) (*responseMeta, io.Read
 		stateMu.Lock()
 		gzipUnsupportedHosts[u.Host] = true
 		stateMu.Unlock()
-		compressed = false
 		bodyBytes = originalBody
 		headers.Del("Content-Encoding")
 		streamChunked = streamOperation && hasBody
@@ -553,6 +553,7 @@ func startRequest(ctx context.Context, spec requestSpec) (*responseMeta, io.Read
 		Headers:    flattenHeaders(resp.Header),
 		URL:        resp.Request.URL.String(),
 		Redirected: redirected,
+		WireBytes:  len(bodyBytes),
 	}
 	return meta, body, nil
 }
@@ -567,9 +568,6 @@ func normaliseHeaders(pairs [][2]string) http.Header {
 		"Transfer-Encoding", "Upgrade", "Host", "Content-Length", "Proxy-Authorization",
 	} {
 		headers.Del(name)
-	}
-	if headers.Get("Accept-Encoding") == "" {
-		headers.Set("Accept-Encoding", "gzip")
 	}
 	ua := headers.Get("User-Agent")
 	if strings.HasPrefix(ua, "antigravity/hub/") {
@@ -864,7 +862,6 @@ func transportFor(spec requestSpec) (*http.Transport, error) {
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  true,
 	}
 	if http2 {
 		transport.ForceAttemptHTTP2 = true

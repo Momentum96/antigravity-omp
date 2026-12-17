@@ -77,7 +77,7 @@ The default CCPA base URL is `https://daily-cloudcode-pa.googleapis.com`. A none
 
 ### Protocols and headers
 
-The Go sidecar uses these settings for the adapter's requests. The HTTP column shows the protocol observed in the agy 1.5.32 capture.
+The Go sidecar uses these settings for the adapter's requests. The HTTP column shows the protocol observed in the agy 1.5.32 capture. HTTP/1.1 requests let Go's transport add `Accept-Encoding: gzip` in its automatic header position after caller headers; `transport.test.ts` verifies the raw header order and captures raw HTTP/2 preface, `SETTINGS`, `WINDOW_UPDATE`, `HEADERS` and `DATA` frames for `play.googleapis.com/log`.
 
 | Destination | HTTP | TLS ALPN offer | User-Agent |
 | --- | --- | --- | --- |
@@ -119,14 +119,16 @@ Each warmup request and ACL write has a 10-second timeout. A failure does not bl
 
 ### Telemetry
 
-`native-telemetry.ts` posts protobuf batches to `https://play.googleapis.com/log` with `Content-Type: application/octet-stream`. The event content is the captured startup set from warmup (25 events) and the captured generation set after successful generation (20 events), stored in `native-telemetry-capture.ts`. The wrapper builds `clientInfo`, `logSource`, and `requestTime` at send time. Each send replaces captured UUID placeholders with fresh UUIDs and shifts the recorded millisecond and microsecond timestamps to the current time, so the body changes on every send.
+`native-telemetry.ts` posts protobuf batches to `https://play.googleapis.com/log` with `Content-Type: application/octet-stream`. The templates in `native-telemetry-capture.ts` hold the captured startup set (25 events) and generation set (20 events). The materializer emits the runnable startup subset (14 events) and generation subset (17 events); capture-only events tied to print mode, experiment diffs, stale stack traces, captured prompt payloads and synthetic store timings are omitted.
+
+The materializer binds dynamic fields to the current execution context instead of replaying captured sample values. Persistent installation IDs are stored per account profile in the agent state directory, host session IDs are mapped to deterministic UUIDv4 wire values, and the actual cascade, trajectory, request, response, session and model values are injected into every event that carries them. Model strings, tier/region metadata, latency fields and epoch timestamps are refreshed; captured response IDs, 32-hex hashes, placeholder UUIDs and model placeholders are removed. Telemetry batches are serialized per runtime so startup precedes generation and in-flight work is cancelled on shutdown or token expiry.
 
 | Batch | `logSource` | Authorization | Payload |
 | --- | --- | --- | --- |
 | CLI events | `2747` | Bearer token | `clientInfo` includes `clientType = 16` and a nested message with the OS, CLI version, and `antigravity-cli`. |
 | Upload report | `2992` | None | `clientInfo` contains only `clientType = 16`. The report gives upload statistics for source `2747`. |
 
-Event metadata inside the captured templates includes the captured architecture, account tier, and region. The adapter sends an upload report only after the event batch succeeds. In the agy 1.5.32 capture, main event batches of 1024 bytes or more used gzip. The 145-byte upload report stayed uncompressed.
+The upload report records the uncompressed batch size in field 20 and the sidecar's actual sent wire-byte count in field 21. The adapter sends an upload report only after the event batch succeeds and never sends one after shutdown or token expiry. Event metadata uses the selected CLI version, host OS and architecture, and the runtime tier and region. In the agy 1.5.32 capture, main event batches of 1024 bytes or more used gzip. The 145-byte upload report stayed uncompressed.
 
 ### Request compression
 
@@ -190,7 +192,7 @@ The installed macOS arm64 agy 1.5.32 binary, changelist `1045645575`, yielded th
 
 The extractor checks for `h2` and `http/1.1` in `net/http.adjustNextProtos.func1` and requires `stripHTTP2NextProto`. It uses Go's protocol order, not the comparison order in the predicate. `generate.py` overlays `native-http/profile_alpn.go` with both [ALPN offers](#protocols-and-headers). The rest of the profile is the same for both. It also overlays `crypto/tls/handshake_client.go` to set the ClientHello fields and use Go's ECH helpers for GREASE. The build leaves GOROOT unchanged.
 
-`build-native-http.ts` defaults to Go 1.27.5 with `GOEXPERIMENT=boringcrypto`. Linux builds require a C compiler and `CGO_ENABLED=1` to compile the BoringCrypto backend. macOS and Windows builds use `CGO_ENABLED=0` and Go's standard crypto implementation. The audited agy 1.5.31 binary reported Google's internal `go1.28-20261211-RC00`. The sidecar uses public Go for the rest of TLS and for HTTP/2, so matching ClientHello fields does not imply identical TLS records or HTTP/2 frames.
+`build-native-http.ts` reads the selected agy binary's Go build version and uses a cached matching toolchain when available; otherwise it falls back to Go 1.27.5 with `GOEXPERIMENT=boringcrypto` and reports the fallback in verbose builds. Linux builds require a C compiler and `CGO_ENABLED=1` to compile the BoringCrypto backend. macOS and Windows builds use `CGO_ENABLED=0` and Go's standard crypto implementation. The audited agy 1.5.31 binary reported Google's internal `go1.28-20261211-RC00`. The sidecar uses public Go for the rest of TLS and for HTTP/2, so matching ClientHello fields does not imply identical TLS records or HTTP/2 frames; `transport.test.ts` additionally captures the sidecar's raw HTTP/1.1 headers and HTTP/2 frames.
 
 On first use, the sidecar builds in the platform cache directory, under `~/Library/Caches/antigravity-omp/native-bridge` on macOS. Concurrent callers share a matching build. The cache manifest records the agy path, real path, device, inode, timestamps, and size. Replacing agy triggers extraction. If the extracted profile and build inputs match, the build reuses the cached sidecar. A change during extraction aborts the build.
 

@@ -5,7 +5,7 @@ Google Antigravity 계정의 Gemini, Claude, GPT-OSS 모델을 OMP에서 사용�
 ## 요구 사항
 
 - Bun과 OMP.
-- Go. 첫 요청 때 Go 사이드카를 자동으로 빌드하고 캐시합니다. Go 1.27.5 툴체인과 `GOEXPERIMENT=boringcrypto`를 사용하며 `go` 명령이 `PATH`나 기본 설치 위치에 있어야 합니다.
+- Go. 첫 요청 때 Go 사이드카를 자동으로 빌드하고 캐시합니다. 선택한 agy의 Go 빌드 버전과 일치하는 캐시 툴체인을 우선 사용하고, 없으면 Go 1.27.5와 `GOEXPERIMENT=boringcrypto`로 빌드합니다. `go` 명령이 `PATH`나 기본 설치 위치에 있어야 합니다.
 - Python 3. `agy` 바이너리에서 TLS ClientHello 프로필을 정적으로 추출할 때 사용합니다.
 - 읽을 수 있는 `agy` 바이너리. `PI_AGY_PATH`를 지정하면 그 파일만 사용하고, 지정하지 않으면 `PATH`, 일반 설치 위치, `~/.omp/antigravity-cli/bin/<version>/agy` 순서로 찾습니다.
 - Linux에서는 `gcc` 또는 `clang`. Linux는 `CGO_ENABLED=1`, macOS와 Windows는 `CGO_ENABLED=0`으로 빌드합니다.
@@ -61,6 +61,7 @@ TLS ClientHello는 선택한 `agy` 바이너리에서 정적으로 추출합니�
 ## CCPA 생성 요청 모킹
 
 - 요청 envelope는 `requestType: "agent"`, `userAgent: "antigravity"`, 고정 `sessionId`, `requestId: "agent/<cascade>/<timestamp>/<trajectory>/<step>"`를 사용합니다.
+- OMP 세션 ID는 외부로 그대로 나가지 않습니다. 영속 설치 salt로 UUIDv4 형태의 `cascade_id`/`root_cascade_id`를 결정적으로 만들고 같은 값을 `requestId`, `labels`, 텔레메트리에 사용합니다.
 - `labels`에 `cascade_id`, `root_cascade_id`, `trajectory_id`, `request_id`, `last_step_index`, `model_enum`, `used_claude`, `used_claude_conservative`, `used_non_gemini_model`을 채웁니다.
 - 함수 선언은 항상 typed schema로 보냅니다. `toolConfig`는 명시한 경우에만 넣고 Gemini 계열 `auto`는 `VALIDATED`, 그 밖의 `auto`는 `AUTO`, `required`는 `ANY`, `none`은 `NONE`, 이름 지정은 `ANY`와 `allowedFunctionNames`를 사용합니다.
 - `maxOutputTokens`와 `thinkingConfig`는 계정 모델 roster 값을 사용합니다. thinking level은 대문자 CCPA enum으로 보냅니다.
@@ -109,10 +110,11 @@ The USER will send you requests, which you must always prioritize addressing. Us
 ## 텔레메트리 모킹
 
 - `https://play.googleapis.com/log`로 HTTP/2 POST를 보냅니다. `Content-Type`은 `application/octet-stream`입니다. 생성 배치는 성공한 요청에만 보냅니다. 전송 준비나 업로드 실패는 생성 결과에 영향을 주지 않습니다.
-- `agy` 1.5.32 캡처에서 가져온 startup 이벤트 25개와 generation 이벤트 20개를 템플릿으로 사용합니다. 전송 껍데기의 `clientInfo`, `logSource`, `requestTime`은 매번 새로 만듭니다.
-- 보낼 때마다 이벤트 안의 UUID를 새 UUID로 바꾸고, 저장된 밀리초와 마이크로초 타임스탬프를 현재 시각으로 옮깁니다. 배치의 `requestTime`과 업로드 보고서 ID도 새로 만듭니다.
+- `agy` 1.5.32 캡처의 startup 25개와 generation 20개 템플릿에서 현재 실행과 연결할 수 없는 캡처 전용 이벤트를 제외하고 startup 14개와 generation 17개를 보냅니다. 전송 껍데기의 `clientInfo`, `logSource`, `requestTime`은 매번 새로 만듭니다.
+- 계정 프로필별 설치 ID(`machineId`, `installation_id`, `antigravity_ide_installation_id`)는 영속 저장해 재사용합니다. `cascade_id`, `trajectory_id`, `request_id`, `responseId`, `sessionId`, 실제 모델명·enum, tier/region, 지연 시간을 실행 컨텍스트에서 주입합니다. 캡처의 고정 `responseId`, 32자리 hex, 플레이스홀더 UUID, 모델 플레이스홀더는 제거합니다.
+- 이벤트의 epoch 타임스탬프는 현재 시각 기준으로 이동하고, 계정 런타임별 직렬 큐로 startup 뒤 generation 순서를 유지합니다. 종료·토큰 만료 시 대기 중인 전송을 취소합니다.
 - 이벤트 배치는 `logSource 2747`, Bearer 인증, 중첩 `clientInfo`를 사용합니다.
-- 배치 전송에 성공하면 `logSource 2992` 업로드 보고서를 인증 헤더 없이 보냅니다.
+- 배치 전송에 성공하면 `logSource 2992` 업로드 보고서를 인증 헤더 없이 보냅니다. 보고서의 필드 20에는 압축 전 배치 크기, 필드 21에는 브리지가 실제 전송한 바이트 수를 기록합니다.
 - 캡처한 1.5.32 환경에서는 1024바이트 이상인 이벤트 배치를 gzip으로 압축하고 145바이트 보고서는 압축하지 않았습니다. 현재 기준은 아래 요청 압축 모킹 규칙을 따릅니다.
 
 ## 요청 압축 모킹

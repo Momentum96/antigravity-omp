@@ -21,7 +21,7 @@ afterEach(() => {
   else process.env.AGY_GZIP_REQUEST_MIN_BYTES = originalGzipMinimum;
 });
 
-test.each(["", "/ccpa"])("compresses eligible generation bodies with exact length (prefix=%s)", async (prefix) => {
+test.each(["", "/ccpa"])("reports the exact gzip wireBytes for generation bodies (prefix=%s)", async (prefix) => {
   process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1024";
   const body = JSON.stringify({ text: "요청 본문 ".repeat(1_000) });
   const observed = Promise.withResolvers<{ headers: http.IncomingHttpHeaders; body: Buffer }>();
@@ -38,6 +38,7 @@ test.each(["", "/ccpa"])("compresses eligible generation bodies with exact lengt
   const received = await observed.promise;
   expect(received.headers["content-encoding"]).toBe("gzip");
   expect(received.headers["content-length"]).toBe(String(received.body.length));
+  expect(response).toHaveProperty("wireBytes", received.body.length);
   expect(received.headers["transfer-encoding"]).toBeUndefined();
   expect(gunzipSync(received.body).toString()).toBe(body);
 });
@@ -80,7 +81,7 @@ test.each([
 
 test("retries a gzip rejection once uncompressed and remembers it until transport shutdown", async () => {
   process.env.AGY_GZIP_REQUEST_MIN_BYTES = "1";
-  const body = "generation ".repeat(1_000);
+  const body = "generation 요청 ".repeat(1_000);
   const received: { encoding: string | undefined; body: string }[] = [];
   await using target = await endpoint((request, response) => {
     const chunks: Buffer[] = [];
@@ -96,7 +97,12 @@ test("retries a gzip rejection once uncompressed and remembers it until transpor
     });
   });
   for (let count = 0; count < 2; count++) {
-    expect(await (await antigravityFetch(target.url, post({ body }))).text()).toBe("ok");
+    const response = await antigravityFetch(target.url, post({ body }));
+    expect(response.status).toBe(200);
+    expect(response.url).toBe(target.url);
+    expect(response.redirected).toBe(false);
+    expect(response).toHaveProperty("wireBytes", Buffer.byteLength(body));
+    expect(await response.text()).toBe("ok");
   }
   expect(received).toEqual([
     { encoding: "gzip", body },
@@ -198,6 +204,8 @@ test.each([301, 302, 303])("does not carry generated gzip state into a bodyless 
   });
   const response = await antigravityFetch(target.url, post({ body: "generation ".repeat(1_000) }));
   expect(response.status).toBe(415);
+  expect(response.redirected).toBe(true);
+  expect(response.url).toBe(new URL("/redirected", target.url).href);
   expect(await response.text()).toBe("denied");
   expect(received).toHaveLength(2);
   expect(received[0]).toMatchObject({ method: "POST", encoding: "gzip" });
@@ -646,6 +654,124 @@ test("negotiates h2 and reports the Go HTTP/2 effective SETTINGS values", async 
   }
 });
 
+
+test("emits Accept-Encoding in Go's automatic header order after caller headers", async () => {
+  const sockets = new Set<net.Socket>();
+  const observed = Promise.withResolvers<string>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.once("close", () => sockets.delete(socket));
+    let raw = "";
+    const onData = (chunk: Buffer) => {
+      raw += chunk.toString("latin1");
+      if (!raw.includes("\r\n\r\n")) return;
+      socket.removeListener("data", onData);
+      observed.resolve(raw);
+      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    };
+    socket.on("data", onData);
+  });
+  const port = await listen(server);
+  try {
+    const response = await antigravityFetch(`http://127.0.0.1:${port}/v1internal:streamGenerateContent`, post({
+      body: "{}",
+      headers: { Authorization: "Bearer header-order", "User-Agent": "antigravity/cli/1.5.32" },
+    }));
+    expect(await response.text()).toBe("ok");
+    const raw = await observed.promise;
+    const lines = raw.slice(0, raw.indexOf("\r\n\r\n")).split("\r\n").slice(1);
+    const names = lines.map((line) => line.slice(0, line.indexOf(":")).toLowerCase());
+    expect(names.indexOf("authorization")).toBeGreaterThan(-1);
+    expect(names.indexOf("accept-encoding")).toBeGreaterThan(names.indexOf("authorization"));
+    expect(names.filter((name) => name === "accept-encoding")).toHaveLength(1);
+    expect(raw).toContain("Accept-Encoding: gzip\r\n");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    const closed = Promise.withResolvers<void>();
+    server.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
+
+test("emits raw HTTP/2 preface, SETTINGS, WINDOW_UPDATE, HEADERS and DATA frames", async () => {
+  const preface = Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+  const sockets = new Set<net.Socket>();
+  const captured = Promise.withResolvers<Buffer>();
+  function completeFrames(buffer: Buffer) {
+    const frames: { type: number; flags: number; stream: number; payload: Buffer }[] = [];
+    let offset = preface.length;
+    while (offset + 9 <= buffer.length) {
+      const length = buffer.readUIntBE(offset, 3);
+      if (offset + 9 + length > buffer.length) break;
+      frames.push({
+        type: buffer[offset + 3] ?? 0,
+        flags: buffer[offset + 4] ?? 0,
+        stream: buffer.readUInt32BE(offset + 5) & 0x7fffffff,
+        payload: buffer.subarray(offset + 9, offset + 9 + length),
+      });
+      offset += 9 + length;
+    }
+    return frames;
+  }
+  const server = tls.createServer({ key, cert, ALPNProtocols: ["h2"] }, (socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.once("close", () => sockets.delete(socket));
+    let buffer = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (buffer.length < preface.length) return;
+      if (completeFrames(buffer).some((frame) => frame.type === 0 && frame.stream === 1)) captured.resolve(buffer);
+    });
+  });
+  const port = await listen(server);
+  const controller = new AbortController();
+  try {
+    const options: BunFetchRequestInit & { http2?: boolean } = {
+      ...post({ body: new Uint8Array([1, 2, 3]), headers: { "Content-Type": "application/octet-stream" } }),
+      http2: true,
+      signal: controller.signal,
+    };
+    const pending = antigravityFetch(`https://127.0.0.1:${port}/log`, options);
+    const buffer = await Promise.race([
+      captured.promise,
+      pending.then(() => {
+        throw new Error("HTTP/2 request ended before frames were captured");
+      }),
+    ]);
+    controller.abort();
+    const error = await pending.catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ name: "AbortError" });
+    expect(buffer.subarray(0, preface.length)).toEqual(preface);
+    const frames = completeFrames(buffer);
+    expect(frames.map(({ type, stream, flags }) => [type, stream, flags])).toEqual([
+      [4, 0, 0], // SETTINGS
+      [8, 0, 0], // WINDOW_UPDATE
+      [1, 1, 4], // HEADERS, END_HEADERS
+      [0, 1, 1], // DATA, END_STREAM
+    ]);
+    const settings = frames[0]?.payload;
+    if (!settings) throw new Error("Missing SETTINGS frame payload");
+    expect(settings.length).toBe(4 * 6);
+    const values: [number, number][] = [];
+    for (let offset = 0; offset < settings.length; offset += 6) {
+      const id = settings.readUInt16BE(offset);
+      const value = settings.readUInt32BE(offset + 2);
+      values.push([id, value]);
+    }
+    expect(values).toEqual([[2, 0], [4, 4194304], [5, 1048576], [6, 10485760]]);
+    expect(frames[1]?.payload).toEqual(Buffer.from([0x40, 0x00, 0x00, 0x00]));
+    expect(frames[3]?.payload).toEqual(Buffer.from([1, 2, 3]));
+  } finally {
+    controller.abort();
+    for (const socket of sockets) socket.destroy();
+    const closed = Promise.withResolvers<void>();
+    server.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
+
 test.each([false, true].flatMap((streaming) => ["", "/ccpa"].map((prefix) => ({ streaming, prefix }))))(
   "preserves UTF-8 bytes with $prefix stream request framing=$streaming", async ({ streaming, prefix }) => {
   const body = "한국어 😀\u0000 finish";
@@ -666,6 +792,7 @@ test.each([false, true].flatMap((streaming) => ["", "/ccpa"].map((prefix) => ({ 
   expect(await response.text()).toBe("ok");
   const received = await observed.promise;
   expect(received.body).toEqual(Buffer.from(body));
+  expect(response).toHaveProperty("wireBytes", received.body.length);
   expect(received.headers["content-length"]).toBe(streaming ? undefined : String(Buffer.byteLength(body)));
   expect(received.headers["transfer-encoding"]).toBe(streaming ? "chunked" : undefined);
   expect(received.rawHeaders.filter((_value, index) => index % 2 === 0).slice(0, 3))
@@ -684,6 +811,7 @@ test("GET uses the Go HTTP/1.1 fallback UA and no body framing", async () => {
   };
   const response = await antigravityFetch(target.url, options);
   await response.text();
+  expect(response).not.toHaveProperty("wireBytes");
   const headers = await observed.promise;
   expect(headers["user-agent"]).toBe("Go-http-client/1.1");
   expect(headers["content-length"]).toBeUndefined();

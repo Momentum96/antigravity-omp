@@ -10,6 +10,7 @@ import { fixtureFetch, fixtureRoster, loadExtension, loopbackJson } from "./exte
 import { antigravityUserAgent, CCPA_ENDPOINT } from "./auth";
 import { clearNativeModels, discoverNativeModels, ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
 import { antigravityFetch } from "./transport";
+import { outboundWireUuid } from "./native-wire-identity";
 import { envelope } from "./wire";
 
 const cases: { id: string; choice?: ToolChoice; modelProvider?: string; mode?: string; names?: string[] }[] = [
@@ -440,8 +441,8 @@ test.each(cases)(
         request: {
           sessionId: "-3750763034362895579",
           labels: {
-            cascade_id: "http-session",
-            root_cascade_id: "http-session",
+            cascade_id: outboundWireUuid("http-session", "cascade"),
+            root_cascade_id: outboundWireUuid("http-session", "cascade"),
             model_enum:
               id === "claude-sonnet-4-6"
                 ? "MODEL_PLACEHOLDER_M35"
