@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { logger } from "@oh-my-pi/pi-utils";
 import { resolveNativeClientIdentity } from "./native-identity";
 import { nativeRuntimeFor } from "./native-control";
 import { CAPTURED_TELEMETRY, type CapturedTelemetryTemplate } from "./native-telemetry-capture";
@@ -190,21 +191,26 @@ export async function sendNativeTelemetry(
   phase: NativeTelemetryPhase,
   fetcher?: FetchImpl,
 ): Promise<void> {
-  const runtime = nativeRuntimeFor(token);
-  if (!runtime) return;
-  const send = fetcher ?? runtime.fetcher;
-  const { version } = resolveNativeClientIdentity();
-  const template = CAPTURED_TELEMETRY[phase];
-  const start = Date.now();
-  const body = concat(
-    fieldBytes(1, clientInfo(version)),
-    fieldVarint(2, CLI_LOG_SOURCE),
-    materializeCapturedEvents(template, start),
-    fieldVarint(4, start),
-  );
-  const status = await postTelemetry(send, runtime.signal, token, body);
-  if (status === undefined || runtime.signal.aborted) return;
-  const end = Date.now();
-  const report = uploadReport(start, end, body.byteLength, template.eventCount, status);
-  await postTelemetry(send, runtime.signal, undefined, report);
+  try {
+    const runtime = nativeRuntimeFor(token);
+    if (!runtime) return;
+    const send = fetcher ?? runtime.fetcher;
+    const { version } = resolveNativeClientIdentity();
+    const template = CAPTURED_TELEMETRY[phase];
+    const start = Date.now();
+    const body = concat(
+      fieldBytes(1, clientInfo(version)),
+      fieldVarint(2, CLI_LOG_SOURCE),
+      materializeCapturedEvents(template, start),
+      fieldVarint(4, start),
+    );
+    const status = await postTelemetry(send, runtime.signal, token, body);
+    if (status === undefined || runtime.signal.aborted) return;
+    const end = Date.now();
+    const report = uploadReport(start, end, body.byteLength, template.eventCount, status);
+    await postTelemetry(send, runtime.signal, undefined, report);
+  } catch {
+    // This runs detached from discovery and generation. Never log credentials or captured data.
+    logger.warn("Antigravity telemetry preparation failed", { phase });
+  }
 }

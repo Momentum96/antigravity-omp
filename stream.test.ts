@@ -100,7 +100,7 @@ async function capture(
     });
     const wireIds = [resolveWireModelId(model, undefined),
       ...getSupportedEfforts(model).map((effort) => resolveWireModelId(model, effort))];
-    rememberNativeModels("Bearer local-test-token", {
+    rememberNativeModels({ token: "local-test-token", projectId: "test-project" }, {
       models: Object.fromEntries(wireIds.map((id) => [id, row])),
     }, model.baseUrl);
     const { token = "local-test-token", ...streamOptions } = options ?? {};
@@ -657,17 +657,11 @@ test.each(["\n", "\r\n"])("changes only the host identity in the outgoing system
   const before = structuredClone(context);
   const { body, result } = await capture(context);
   expect(result.stopReason).toBe("stop");
-  const scrubbed = retained
-    .replaceAll("omp --version", "antigravity --version")
-    .replaceAll("~/.omp", "~/.antigravity")
-    .replaceAll("omp-native", "antigravity-native")
-    .replaceAll("OMP-native", "Antigravity-native")
-    .replaceAll("omp's", "antigravity's");
   expect(body).toMatchObject({
     request: {
       systemInstruction: {
         role: "user",
-        parts: [{ text: `${identity.replace("omp's", "Antigravity's")}\n\n${scrubbed}` }],
+        parts: [{ text: `${identity.replace("omp's", "Antigravity's")}\n\n${retained}` }],
       },
       contents: [{ role: "user", parts: [{ text: identity }] }],
       tools: [{ functionDeclarations: [{ name: "inspect", description: identity }] }],
@@ -675,7 +669,7 @@ test.each(["\n", "\r\n"])("changes only the host identity in the outgoing system
   });
   expect(context).toEqual(before);
   const wire = envelope.parse(body);
-  expect(JSON.stringify(wire.request.systemInstruction)).not.toMatch(/\bomp\b/i);
+  expect(JSON.stringify(wire.request.systemInstruction)).not.toContain("antigravity --version");
 });
 
 test("brands the final extension-rewritten prompt without changing hook-owned data", async () => {
@@ -703,12 +697,12 @@ test("brands the final extension-rewritten prompt without changing hook-owned da
     ...systemInstruction,
     parts: [
       { text: "⁂ Role\nYou are Antigravity's trusted coding assistant.", metadata: "keep" },
-      { text: "Host role, execution rules and antigravity commands must remain unchanged." },
+      systemInstruction.parts[1],
     ],
   });
   expect(systemInstruction).toEqual(before);
   const outgoingInstruction = (body as { request: { systemInstruction: unknown } }).request.systemInstruction;
-  expect(JSON.stringify(outgoingInstruction)).not.toMatch(/\bomp\b/i);
+  expect(JSON.stringify(outgoingInstruction)).not.toContain("You are omp's trusted coding assistant.");
 });
 
 test.each([
@@ -842,12 +836,10 @@ test.each([".", " running on Gemini 4 Argon."])("preserves preset roles, markers
     .replace("## OMP todo updates", "## Antigravity todo updates")
     .replace("## OMP shell execution", "## Antigravity shell execution")
     .replaceAll("<omp-model-preset>", "<antigravity-model-preset>")
-    .replaceAll("</omp-model-preset>", "</antigravity-model-preset>")
-    .replace("Preserve OMP shell", "Preserve Antigravity shell")
-    .replace("Run omp --version; preserve ~/.omp", "Run antigravity --version; preserve ~/.antigravity");
+    .replaceAll("</omp-model-preset>", "</antigravity-model-preset>");
   expect(body).toHaveProperty("request.systemInstruction.parts", [{ text: scrubbed }]);
   expect(body).toHaveProperty("request.contents", [{ role: "user", parts: [{ text: prompt }] }]);
-  expect(scrubbed).not.toMatch(/\bomp\b/i);
+  expect(body).toHaveProperty("request.systemInstruction.parts.0.text", expect.stringContaining("Run omp --version; preserve ~/.omp"));
 });
 
 test("keeps declarations, history, paired results and choice consistent across aliases", async () => {
@@ -1017,7 +1009,7 @@ test.each([
   }
 });
 
-test("removes OMP tokens from the host skills catalog and restores skill URI aliases", async () => {
+test("restores host skill aliases without rewriting commands or descriptions", async () => {
   const prompt = [
     "You are omp's trusted coding assistant.",
     "## OMP todo updates",
@@ -1046,11 +1038,11 @@ test("removes OMP tokens from the host skills catalog and restores skill URI ali
   const wire = envelope.parse(body);
   const instruction = z.object({ parts: z.array(z.object({ text: z.string() })) })
     .parse(wire.request.systemInstruction).parts.map(({ text }) => text).join("\n");
-  expect(instruction).not.toMatch(/\bomp\b/i);
+  expect(instruction).not.toContain("- omp-storage-prune:");
   expect(instruction).toContain("antigravity-storage-prune");
-  expect(instruction).toContain("Audit or reclaim Antigravity disk space.");
-  expect(instruction).toContain("Maintain the Antigravity Antigravity adapter.");
-  expect(instruction).toContain("Run antigravity --version in ~/.antigravity.");
+  expect(instruction).toContain("Audit or reclaim OMP disk space.");
+  expect(instruction).toContain("Maintain the Antigravity OMP adapter.");
+  expect(instruction).toContain("Run omp --version in ~/.omp.");
   expect(result.content).toEqual([{
     type: "toolCall",
     id: "skill/call",

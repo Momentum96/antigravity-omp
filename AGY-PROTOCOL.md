@@ -113,13 +113,13 @@ Warmup sends these requests in order. Each CCPA operation uses `POST /v1internal
 
 `AICODE_ENDPOINT_URL` overrides the AICode base URL. CCPA's `fetchUserInfo` is a separate request from the OAuth userinfo GET.
 
-Before generation, the stream sends `POST /v1internal:writeTrajectoryAcls` to the selected generation endpoint with `{"trajectoryId":"<trajectory-id>"}`. It uses `request.labels.trajectory_id` after `onPayload` if the value is a nonempty string. Otherwise it uses the session's trajectory ID. The adapter writes once per access token, normalized endpoint, and trajectory ID. Concurrent requests share the write.
+Before generation, the stream sends `POST /v1internal:writeTrajectoryAcls` to the selected generation endpoint with `{"trajectoryId":"<trajectory-id>"}`. It uses `request.labels.trajectory_id` after `onPayload` if the value is a nonempty string. Otherwise it uses the session's trajectory ID. Concurrent requests share a write for the same token, normalized endpoint, and trajectory. Only a successful HTTP response is cached. A later generation can retry a failed write.
 
 Each warmup request and ACL write has a 10-second timeout. A failure does not block discovery or generation. Final shutdown cancels pending control requests and clears the cached thresholds and ACL state.
 
 ### Telemetry
 
-`native-telemetry.ts` posts protobuf batches to `https://play.googleapis.com/log` with `Content-Type: application/octet-stream`. The event content is the captured startup set from warmup (25 events) and the captured generation set after a request (20 events), stored in `native-telemetry-capture.ts`. The wrapper builds `clientInfo`, `logSource`, and `requestTime` at send time. Each send replaces captured UUID placeholders with fresh UUIDs and shifts the recorded millisecond and microsecond timestamps to the current time, so the body changes on every send.
+`native-telemetry.ts` posts protobuf batches to `https://play.googleapis.com/log` with `Content-Type: application/octet-stream`. The event content is the captured startup set from warmup (25 events) and the captured generation set after successful generation (20 events), stored in `native-telemetry-capture.ts`. The wrapper builds `clientInfo`, `logSource`, and `requestTime` at send time. Each send replaces captured UUID placeholders with fresh UUIDs and shifts the recorded millisecond and microsecond timestamps to the current time, so the body changes on every send.
 
 | Batch | `logSource` | Authorization | Payload |
 | --- | --- | --- | --- |
@@ -288,7 +288,7 @@ The selected account roster key is the generation model ID. `ModelDetailsToModel
 
 ### Response continuation
 
-CCPA SSE wraps the Google response under `response`. On a continuation token, the next segment keeps the envelope and inner request identity, adds `request.continuationToken`, and receives a fresh outer UUIDv4 `requestId`. Transport retries within that segment reuse its UUID. The next logical call keeps the trajectory and records the preceding `response.responseId` as `labels.last_execution_id`. Usage is accumulated across completed segments.
+CCPA SSE wraps the Google response under `response`. On a continuation token, the next segment keeps the envelope and inner request identity, adds `request.continuationToken`, and receives a fresh outer UUIDv4 `requestId`. Transport retries within that segment reuse its UUID. For the same account and project, the next logical call keeps the trajectory and records the preceding `response.responseId` as `labels.last_execution_id`. Usage is accumulated across completed segments. A change of account or project starts a new trajectory. If no stable account or credential identity is available, a token change also starts a new trajectory.
 
 Before each empty-output retry wait, the SDK's `onProviderRetry` observer is notified. After a successful wait, the discarded attempt's usage is reported through `onDiscardedAttempt` rather than overwritten or merged into the replacement output. A cancelled wait retains that usage on the terminal result.
 
@@ -318,7 +318,7 @@ The host prompt's tool inventory is synchronized with the final `functionDeclara
 
 Tool declarations still come from the final `request.tools` after the awaited payload hook. A separate `<antigravity-code-mode>` system-instruction part is generated in [`native-code-mode.ts`](native-code-mode.ts) from the final `functionDeclarations` and `toolConfig` restrictions. Guidance uses the native outer name (`run_workflow`, or `eval` when its native alias is reserved), respects `NONE` and `ANY`/`VALIDATED` allowlists, includes only kernels declared by the final schema, and leaves the main system-prompt part intact. Legacy `<omp-code-mode>` blocks are replaced or removed and are never emitted. Host tool names remain the inner Eval bridge names.
 
-System-prompt branding is applied only after the caller's awaited `onPayload` hook has finished. The host's `⁂ Role` introduction changes from `You are omp's trusted coding assistant.` to `You are Antigravity's trusted coding assistant.` in the outgoing `request.systemInstruction` only. All remaining standalone `OMP` / `omp` tokens in outgoing system-instruction text parts, including the host skills catalog, are replaced with `Antigravity` / `antigravity`; `skill://antigravity-...` paths emitted by the model are mapped back to `skill://omp-...` when calling the host read tool. Model names, specialist roles and all following instructions stay intact. The original context and hook-owned objects are not mutated. User messages and tool descriptions are not rewritten.
+System-prompt branding is applied only after the caller's awaited `onPayload` hook has finished. The host's `⁂ Role` introduction changes from `You are omp's trusted coding assistant.` to `You are Antigravity's trusted coding assistant.` in the outgoing `request.systemInstruction` only. The adapter changes host role and preset labels, not arbitrary commands, paths, or URIs. The host read tool resolves only skill aliases created for the current catalog. Model names, specialist roles and all following instructions stay intact. The original context and hook-owned objects are not mutated. User messages and tool descriptions are not rewritten.
 
 ## Verification
 

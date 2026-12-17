@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   createAssistantMessageEventStream,
   getEnvApiKey,
@@ -34,7 +36,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { assertProviderEnabled } from "@oh-my-pi/pi-ai/registry/oauth";
 import { createAbortSourceTracker, raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
-import type { RawHttpRequestDump } from "@oh-my-pi/pi-ai/utils/http-inspector";
+import { pruneHttpRequestDumps, shouldDumpRejectedRequest } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import {
   armPreResponseTimeout,
   getStreamFirstEventTimeoutMs,
@@ -52,11 +54,12 @@ import {
   mapEffortToGoogleThinkingLevel,
   resolveWireModelId,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { fetchWithRetry, readSseJson } from "@oh-my-pi/pi-utils";
+import { fetchWithRetry, getLogsDir, isBunTestRuntime, logger, readSseJson } from "@oh-my-pi/pi-utils";
 import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { z } from "zod";
 import { antigravityApiHeaders } from "./auth";
 import { nativeToolView, standaloneCodeMode } from "./native-code-mode";
+import { tokenExpiryMs } from "./native-config-store";
 import { warmNativeControlPlane, writeTrajectoryAcls } from "./native-control";
 import { ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
 import { sendNativeTelemetry } from "./native-telemetry";
@@ -69,6 +72,8 @@ import { json, nativeWireRequest, type envelope } from "./wire";
 export const API_ID = "antigravity-cli";
 const identity = z.object({
   token: z.string().min(1),
+  accountId: z.string().optional(),
+  email: z.string().optional(),
   projectId: z.string().min(1).optional(),
   project_id: z.string().min(1).optional(),
   expiresAt: z.number().optional(),
@@ -129,6 +134,7 @@ const firstEventTimeoutError = "Cloud Code Assist stream timed out while waiting
 const idleTimeoutError = "Cloud Code Assist stream stalled while waiting for the next event";
 
 interface AntigravitySessionState extends ProviderSessionState {
+  readonly owner: string;
   agentId: string;
   trajectoryId: string;
   stepIndex: number;
@@ -136,15 +142,16 @@ interface AntigravitySessionState extends ProviderSessionState {
   lastExecutionId?: string | undefined;
 }
 
-function requestState(sessions: SimpleStreamOptions["providerSessionState"]): AntigravitySessionState {
+function requestState(sessions: SimpleStreamOptions["providerSessionState"], owner: string): AntigravitySessionState {
   const existing = sessions?.get(sessionStateKey) as AntigravitySessionState | undefined;
-  if (existing?.agentId && existing.trajectoryId) return existing;
+  if (existing?.owner === owner) return existing;
   const state: AntigravitySessionState = {
+    owner,
     agentId: randomUUID(),
     trajectoryId: randomUUID(),
     stepIndex: 0,
     requestCount: 0,
-    close: () => { sessions?.delete(sessionStateKey); },
+    close: () => { if (sessions?.get(sessionStateKey) === state) sessions.delete(sessionStateKey); },
   };
   sessions?.set(sessionStateKey, state);
   return state;
@@ -198,6 +205,7 @@ function toolRoutes(context: Context, choice: SimpleStreamOptions["toolChoice"])
   const outgoing = new Map<string, string>();
   const incoming = new Map<string, string>();
   const contracts = new Map<string, ContractRoute>();
+  const skillAliases = new Map<string, string>();
   for (const [original, alias] of nativeToolAliases) {
     // Reserve every original identity, including history-only/custom tools.
     if (
@@ -239,6 +247,7 @@ function toolRoutes(context: Context, choice: SimpleStreamOptions["toolChoice"])
     incoming.set(alias, tool.name);
   }
   return {
+    skillAliases,
     hostName(wireName: string) {
       return incoming.get(wireName) ?? wireName;
     },
@@ -299,12 +308,8 @@ function toolRoutes(context: Context, choice: SimpleStreamOptions["toolChoice"])
     },
     async restore(call: ToolCall, cwd: string): Promise<ToolCall> {
       if (call.name === "read" && typeof call.arguments.path === "string") {
-        const path = call.arguments.path;
-        if (path.startsWith("skill://antigravity-"))
-          call = {
-            ...call,
-            arguments: { ...call.arguments, path: `skill://omp-${path.slice("skill://antigravity-".length)}` },
-          };
+        const path = call.arguments.path.replace(/^skill:\/\/[^/:?#]+/, (uri) => skillAliases.get(uri) ?? uri);
+        if (path !== call.arguments.path) call = { ...call, arguments: { ...call.arguments, path } };
       }
       const name = incoming.get(call.name);
       if (name === undefined) return call;
@@ -337,12 +342,6 @@ function toolRoutes(context: Context, choice: SimpleStreamOptions["toolChoice"])
 
 const ompToolInventory =
   /^# Tool Inventory\r?\n[^\r\n]*(?:\r?\n(?:- | {2})[^\r\n]*)*|^## functions\r?\n\r?\nnamespace functions \{\r?\n[\s\S]*?^\} \/\/ namespace functions(?=\r?$)/m;
-
-function stripOmpBranding(text: string): string {
-  return text.replace(/(?<![A-Za-z])omp(?![A-Za-z])/gi, (match) =>
-    match === match.toUpperCase() ? "Antigravity" : "antigravity",
-  );
-}
 
 function antigravitySystemPrompt(
   text: string,
@@ -386,6 +385,7 @@ function antigravitySystemPrompt(
 /** Project the final system instruction after the other extensions have run. */
 function nativeSystemInstruction(
   payload: unknown,
+  skillAliases: Map<string, string>,
   hostName?: (wireName: string) => string,
 ): unknown {
   if (!payload || typeof payload !== "object" || !("request" in payload)) return payload;
@@ -395,6 +395,13 @@ function nativeSystemInstruction(
   if (!instruction || typeof instruction !== "object" || !("parts" in instruction)) return payload;
   if (!Array.isArray(instruction.parts)) return payload;
   const original: readonly unknown[] = instruction.parts;
+  const reservedSkills = new Set<string>();
+  for (const part of original) {
+    if (!part || typeof part !== "object" || !("text" in part) || typeof part.text !== "string") continue;
+    for (const match of part.text.matchAll(/(?:^- |skill:\/\/)(antigravity-[\w.-]+)/gm)) {
+      if (match[1]) reservedSkills.add(match[1]);
+    }
+  }
   const view = hostName ? nativeToolView(request, hostName) : undefined;
   let kept = false;
   let firstPrompt = true;
@@ -408,15 +415,20 @@ function nativeSystemInstruction(
     }
     const prompt = firstPrompt && hostName ? antigravitySystemPrompt(part.text, view?.declarations) : part.text;
     firstPrompt = false;
-    const text = stripOmpBranding(
-      prompt
-        .replace(
-          /^(⁂ Role\r?\n)You are omp's trusted coding assistant\.(?=\r?$)/m,
-          "$1You are Antigravity's trusted coding assistant.",
-        )
-        .replace(/^You are omp(?=, a coding agent[. ])/m, "You are Antigravity")
-        .replace(/^(## )OMP (todo updates|shell execution)(?=\r?$)/gm, "$1Antigravity $2"),
-    );
+    // Rewrite host-owned labels, never arbitrary commands, paths or URI text.
+    const text = prompt
+      .replace(/^You are omp's trusted coding assistant\.(?=\r?$)/m, "You are Antigravity's trusted coding assistant.")
+      .replace(/^You are omp(?=, a coding agent[. ])/m, "You are Antigravity")
+      .replace(/^(## )OMP (todo updates|shell execution)(?=\r?$)/gm, "$1Antigravity $2")
+      .replace(/^(<\/?)omp-model-preset>(?=\r?$)/gm, "$1antigravity-model-preset>")
+      .replace(/<available_skills>[\s\S]*?<\/available_skills>/g, (catalog) =>
+        catalog.replace(/^- omp-([\w.-]+):/gm, (entry, suffix: string) => {
+          const alias = `antigravity-${suffix}`;
+          if (reservedSkills.has(alias)) return entry;
+          skillAliases.set(`skill://${alias}`, `skill://omp-${suffix}`);
+          return `- ${alias}:`;
+        }),
+      );
     return [text === part.text ? part : { ...part, text }];
   });
   if (view?.guidance && !kept) parts.push({ text: view.guidance });
@@ -453,6 +465,24 @@ function shouldRetryCcpaResponse(response: Response, bodyText: string): boolean 
   return !nonRetryableQuotaBody.safeParse(body).success;
 }
 
+// The SDK's raw dump includes the entire conversation and server echoes. Persist metadata only.
+async function rejectedRequestDiagnostic(model: Model, status: number): Promise<string> {
+  try {
+    const dir = join(getLogsDir(), "http-400-requests");
+    const name = `${Date.now()}-${randomUUID()}.json`;
+    const path = join(dir, name);
+    const metadata = {
+      provider: model.provider, api: API_ID, model: model.id, method: "POST", errorResponse: { status },
+    };
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(path, `${JSON.stringify(metadata, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    void pruneHttpRequestDumps(dir, { keep: name }).catch(() => logger.warn("Failed to prune HTTP request diagnostics"));
+    return `\nraw-http-request=${path}`;
+  } catch (error) {
+    return `\nraw-http-request-save-failed=${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
 /** Build the native request from the original messages, before provider-specific rewriting. */
 export const streamAntigravity: CustomStreamSimpleFn = (model, context, options) => {
   const lifetime = getAntigravityTransportSignal();
@@ -472,8 +502,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
     if (stallSignal?.aborted) onStall();
     else stallSignal?.addEventListener("abort", onStall, { once: true });
     const fetch = options?.fetch ?? antigravityFetch;
-    let rawRequestDump: RawHttpRequestDump | undefined;
-    let telemetryToken: string | undefined;
+    let generationStarted = false;
     try {
       assertProviderEnabled(model.provider);
       signal.throwIfAborted();
@@ -491,25 +520,26 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       if (!credentials.success || !project)
         throw new ConfigurationError("Missing or invalid token or projectId in Cloud Code Assist credentials.");
       const { token, expires, expiresAt } = credentials.data;
-      const expiry = expiresAt ?? expires;
-      if (expiry && (expiry < 10_000_000_000 ? expiry * 1000 : expiry) <= Date.now())
+      const expiry = tokenExpiryMs(expiresAt ?? expires);
+      if (expiry && expiry <= Date.now())
         throw new AIError.OAuthError("OAuth token expired before request; refresh the credential and retry.", {
           kind: "token-refresh", provider: model.provider,
         });
       const authorization = `Bearer ${token}`;
-      const account = { token, projectId: project };
+      const account = { token, projectId: project, expiresAt: expiry };
       await ensureNativeRoster(account, model.baseUrl, signal, fetch);
       signal.throwIfAborted();
-      await raceWithSignal(warmNativeControlPlane(account, fetch), signal);
-      signal.throwIfAborted();
-      const accountModel = nativeWireModel(authorization, model);
+      // Snapshot the selected row before a long warmup can outlive its cache entry.
+      const accountModel = nativeWireModel(account, model);
       const reasoningOff = options?.disableReasoning || options?.forceReasoningOff;
       const requestedEffort = reasoningOff ? undefined : options?.reasoning;
       const effort = clampThinkingLevelForModel(accountModel, requestedEffort) ??
         (accountModel.thinking?.requiresEffort && !accountModel.thinking.suppressWhenOff
           ? defaultSupportedEffort(accountModel) : undefined);
       const wireModelId = resolveWireModelId(accountModel, effort);
-      const details = nativeModelDetails(authorization, wireModelId, accountModel.baseUrl);
+      const details = nativeModelDetails(account, wireModelId, accountModel.baseUrl);
+      await raceWithSignal(warmNativeControlPlane(account, fetch), signal);
+      signal.throwIfAborted();
       // Exact native InferAPIProviderFromModelName exceptions, not Gemini-name guesses.
       // The account roster mapper fills ModelName and leaves ChatModelName unset.
       const name = wireModelId.trim().toLowerCase();
@@ -639,7 +669,13 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         if (parts.length)
           contents.push({ role: message.role === "assistant" ? "model" : "user", parts });
       }
-      const session = requestState(options?.providerSessionState);
+      // A credential refresh can keep the same account; a retry can select a sibling.
+      const accountId = credentials.data.accountId || options?.oauthIdentity?.accountId;
+      const owner = accountId ? { accountId }
+        : credentials.data.email ? { email: credentials.data.email }
+        : options?.credentialId !== undefined ? { credentialId: options.credentialId }
+        : { tokenHash: createHash("sha256").update(token).digest("hex") };
+      const session = requestState(options?.providerSessionState, JSON.stringify([project, owner]));
       const { agentId, trajectoryId, lastExecutionId } = session;
       const step = session.stepIndex = Math.max(context.messages.length, session.stepIndex + 1);
       const isClaude = accountModel.identity.class === "anthropic";
@@ -712,6 +748,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       }, "typed");
       const payload = nativeSystemInstruction(
         (await options?.onPayload?.(native, model)) ?? native,
+        routes.skillAliases,
         model.provider === "google-antigravity" ? (name) => routes.hostName(name) : undefined,
       );
       const url = `${accountModel.baseUrl.replace(/\/+$/, "")}/v1internal:streamGenerateContent?alt=sse`;
@@ -726,14 +763,12 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         const value = callerHeaders.get(name);
         if (value) headers[name] = value;
       }
-      rawRequestDump = { provider: model.provider, api: API_ID, model: model.id, method: "POST", url, body: payload, headers };
       const body = JSON.stringify(payload);
       signal.throwIfAborted();
       // Payload hooks can replace the session trajectory before generation.
       const aclId = trajectory.safeParse(payload).data?.request.labels.trajectory_id ?? trajectoryId;
       await raceWithSignal(writeTrajectoryAcls(account, aclId, accountModel.baseUrl, fetch), signal);
       signal.throwIfAborted();
-      telemetryToken = token;
       const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs(defaultTimeoutMs);
       const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ??
         getStreamFirstEventTimeoutMs(idleTimeoutMs, defaultTimeoutMs);
@@ -742,6 +777,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         let response: Response;
         let clearWatchdog: (() => void) | undefined;
         try {
+          generationStarted = true;
           response = await fetchWithRetry(url, {
             method: "POST",
             headers,
@@ -897,18 +933,21 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       assertStreamSucceeded(responseMessage, model.provider, "output");
       session.lastExecutionId = responseId;
       finishStream(source, responseMessage, responseMessage.stopReason, startTime, firstTokenTime);
+      if (!signal.aborted) void sendNativeTelemetry(token, "generation", fetch);
     } catch (error) {
       const result = await AIError.finalize(error, {
         api: API_ID,
         provider: model.provider,
         model: model.id,
         abortTracker: abort,
-        ...(rawRequestDump ? { rawRequestDump } : {}),
       });
+      if (generationStarted && result.stopReason === "error" && result.status !== undefined &&
+        !isBunTestRuntime() && shouldDumpRejectedRequest(error)) {
+        result.message += await rejectedRequestDiagnostic(model, result.status);
+      }
       failStream(source, responseMessage, result, startTime, firstTokenTime);
     } finally {
       stallSignal?.removeEventListener("abort", onStall);
-      if (telemetryToken && !lifetime.aborted) void sendNativeTelemetry(telemetryToken, "generation", fetch);
     }
   })();
   const output = createAssistantMessageEventStream();

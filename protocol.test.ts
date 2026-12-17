@@ -452,7 +452,7 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
         model,
         sessionManager: { getSessionId: () => "http-session", getBranch: () => [] },
       };
-      rememberNativeModels("Bearer local-test-token", {
+      rememberNativeModels({ token: "local-test-token", projectId: "test-project" }, {
         models: {
           "gemini-3.8-flash": { model: "MODEL_PLACEHOLDER_M320", maxOutputTokens: 65536 },
         },

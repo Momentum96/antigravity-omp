@@ -15,8 +15,12 @@ function capturedTemplate(
   millisecondOffsets: readonly number[],
   microsecondOffsets: readonly number[],
 ): CapturedTelemetryTemplate {
+  // Decode inside sendNativeTelemetry's error boundary, not while loading the provider.
+  let events: Uint8Array<ArrayBuffer> | undefined;
   return {
-    events: new Uint8Array(gunzipSync(Buffer.from(eventsGzipBase64, "base64"))),
+    get events() {
+      return events ??= new Uint8Array(gunzipSync(Buffer.from(eventsGzipBase64, "base64")));
+    },
     eventCount,
     maxTimeMs,
     millisecondOffsets,

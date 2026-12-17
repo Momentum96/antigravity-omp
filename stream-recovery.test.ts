@@ -74,7 +74,7 @@ async function loopbackStream(
     },
   });
   const origin = server.url.origin;
-  rememberNativeModels(`Bearer ${token}`, {
+  rememberNativeModels({ token, projectId: "local-fixture" }, {
     models: { [resolveWireModelId(model, reasoning)]: { model: "LOCAL_STREAM_MODEL" } },
   }, origin);
   const send = () => streamSimple(
@@ -568,7 +568,7 @@ test.each([
   const stream = streamSimple(model, { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] }, {
     apiKey: ({ error }) => {
       if (error) retryStatuses.push(errorStatus(error));
-      return JSON.stringify({ token: error ? recoveredToken : refusedToken, projectId: "local-project" });
+      return JSON.stringify({ token: error ? recoveredToken : refusedToken, projectId: "fixture-project" });
     },
     fetch: fixtureFetch({
       tokens: [refusedToken, recoveredToken],
@@ -609,7 +609,7 @@ test.each([rosterPath, generationPath])("keeps caller abort separate while readi
     signal: abort.signal,
     apiKey: ({ error }) => {
       if (error) retry(error);
-      return JSON.stringify({ token: accountToken, projectId: "local-project" });
+      return JSON.stringify({ token: accountToken, projectId: "fixture-project" });
     },
     fetch: fixtureFetch({
       tokens: [accountToken],

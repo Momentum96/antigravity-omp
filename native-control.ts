@@ -1,11 +1,12 @@
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { z } from "zod";
 import { antigravityApiHeaders, CCPA_ENDPOINT } from "./auth";
-import { clearNativeRequestConfig, setNativeGzipMinimum } from "./native-config-store";
+import { clearNativeRequestConfig, scheduleExpiry, setNativeGzipMinimum } from "./native-config-store";
 
 export interface NativeControlCredentials {
   token: string;
   projectId?: string | undefined;
+  expiresAt?: number | undefined;
 }
 
 export interface NativeControlEvent {
@@ -21,6 +22,7 @@ interface ControlClient {
 }
 
 export interface NativeRuntime {
+  cancelExpiry?: () => void;
   readonly fetcher: FetchImpl;
   gzipMinimum: number;
   tier?: string;
@@ -63,9 +65,10 @@ async function requestJson(
   client.onEvent?.({ name: `${name}_start`, timeMs: Date.now() });
   try {
     const response = await client.fetcher(`${endpoint}:${operation}`, { ...init, signal });
-    if (!response.ok) {
+    if (!response.ok || operation === "writeTrajectoryAcls") {
+      // The ACL acknowledgement is the HTTP status, including an empty 204.
       await response.body?.cancel();
-      return undefined;
+      return response.ok || undefined;
     }
     return await response.json();
   } catch {
@@ -120,6 +123,12 @@ export function warmNativeControlPlane(
     runtime = { fetcher, gzipMinimum: 0, acls: new Map(), signal: controlLifetime.signal };
     runtimes.set(authorization, runtime);
   }
+  if (credentials.expiresAt && !runtime.cancelExpiry) {
+    runtime.cancelExpiry = scheduleExpiry(credentials.expiresAt, () => {
+      runtimes.delete(authorization);
+      setNativeGzipMinimum(authorization, 0);
+    });
+  }
   if (runtime.ready) return runtime.ready;
   const project = credentials.projectId;
   if (!project) return Promise.resolve();
@@ -141,7 +150,7 @@ export function warmNativeControlPlane(
     const first = await fetchConfig(client);
     const second = await fetchConfig(client);
     const minimum = first ?? second ?? gzipMinimumFromFlags(experiments.safeParse(listed).data?.flags);
-    if (minimum !== undefined && !runtime.signal.aborted) {
+    if (minimum !== undefined && runtimes.get(authorization) === runtime && !runtime.signal.aborted) {
       runtime.gzipMinimum = minimum;
       setNativeGzipMinimum(authorization, minimum);
     }
@@ -164,7 +173,9 @@ export async function writeTrajectoryAcls(
   const existing = runtime.acls.get(key);
   if (existing) return existing;
   const client = { authorization, fetcher: fetcher ?? runtime.fetcher, signal: runtime.signal };
-  const pending = postControl(client, "writeTrajectoryAcls", { trajectoryId }, endpoint).then(() => undefined);
+  const pending = postControl(client, "writeTrajectoryAcls", { trajectoryId }, endpoint).then((acknowledged) => {
+    if (!acknowledged) runtime.acls.delete(key);
+  });
   runtime.acls.set(key, pending);
   return pending;
 }
@@ -176,6 +187,7 @@ export function nativeRuntimeFor(token: string): NativeRuntime | undefined {
 export function clearNativeControlState(): void {
   controlLifetime.abort();
   controlLifetime = new AbortController();
+  for (const runtime of runtimes.values()) runtime.cancelExpiry?.();
   runtimes.clear();
   clearNativeRequestConfig();
 }

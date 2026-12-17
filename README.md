@@ -56,7 +56,7 @@ TLS ClientHello는 선택한 `agy` 바이너리에서 정적으로 추출합니�
 5. `POST /v1internal:listExperiments`, 본문 `{"project":"<project>"}`.
 6. `GET https://aicode.googleapis.com/v1alpha:fetchConfig`를 두 번 보냅니다.
 
-생성 전에는 선택한 생성 엔드포인트로 `POST /v1internal:writeTrajectoryAcls`를 보냅니다. 본문은 `{"trajectoryId":"<trajectory-id>"}`이고, 같은 토큰과 엔드포인트와 trajectory에는 한 번만 보냅니다.
+생성 전에는 선택한 생성 엔드포인트로 `POST /v1internal:writeTrajectoryAcls`를 보냅니다. 본문은 `{"trajectoryId":"<trajectory-id>"}`이고, 토큰, 엔드포인트, trajectory가 같으면 진행 중인 요청과 성공 결과를 공유합니다. 실패하면 다음 생성 때 다시 시도합니다.
 
 ## CCPA 생성 요청 모킹
 
@@ -64,7 +64,9 @@ TLS ClientHello는 선택한 `agy` 바이너리에서 정적으로 추출합니�
 - `labels`에 `cascade_id`, `root_cascade_id`, `trajectory_id`, `request_id`, `last_step_index`, `model_enum`, `used_claude`, `used_claude_conservative`, `used_non_gemini_model`을 채웁니다.
 - 함수 선언은 항상 typed schema로 보냅니다. `toolConfig`는 명시한 경우에만 넣고 Gemini 계열 `auto`는 `VALIDATED`, 그 밖의 `auto`는 `AUTO`, `required`는 `ANY`, `none`은 `NONE`, 이름 지정은 `ANY`와 `allowedFunctionNames`를 사용합니다.
 - `maxOutputTokens`와 `thinkingConfig`는 계정 모델 roster 값을 사용합니다. thinking level은 대문자 CCPA enum으로 보냅니다.
-- continuation token이 있으면 다음 구간에 `request.continuationToken`을 넣고 바깥 `requestId`를 새 UUID로 만듭니다. 다음 호출은 이전 `responseId`를 `labels.last_execution_id`로 넘깁니다.
+- continuation token이 있으면 다음 구간에 `request.continuationToken`을 넣고 바깥 `requestId`를 새 UUID로 만듭니다. 같은 계정과 프로젝트의 다음 호출은 이전 `responseId`를 `labels.last_execution_id`로 넘깁니다. 계정이나 프로젝트가 바뀌면 새 trajectory를 시작합니다.
+- 모델 목록은 토큰, 프로젝트, 엔드포인트별로 구분합니다. 토큰 만료 시각이 있으면 그 시각에 모델 목록과 제어 상태, 압축 설정을 정리합니다.
+- 생성 요청의 HTTP 400·413 진단 파일에는 모델과 상태 코드 등 메타데이터만 저장합니다. 파일 권한은 `0600`입니다.
 - 응답 SSE는 `response` 래퍼를 풀어 스트리밍하고 usage를 누적합니다.
 
 ## 툴 이름과 스키마 모킹
@@ -100,13 +102,13 @@ The USER will send you requests, which you must always prioritize addressing. Us
 ```
 
 - 호스트 프롬프트의 `# Tool Inventory`는 최종 `functionDeclarations` 기준으로 다시 씁니다.
-- 최종 `systemInstruction`의 모든 텍스트에서 독립 `OMP`와 `omp` 토큰을 `Antigravity`와 `antigravity`로 바꿉니다. 스킬 이름과 설명도 포함합니다.
-- 스킬 이름이 `antigravity-...`로 바뀐 경우 모델의 `skill://antigravity-...` 요청을 호스트 `read`에 넘길 때 `skill://omp-...`로 되돌립니다.
+- 호스트 역할과 프리셋 표지만 바꿉니다. 명령어, 파일 경로, URI, 스킬 설명은 그대로 둡니다.
+- 스킬 목록에서 별칭을 만든 경우에만 `read`의 `skill://antigravity-...`를 `skill://omp-...`로 되돌립니다. 기존 이름과 충돌하면 별칭을 만들지 않습니다.
 - 코드모드 안내는 최종 `functionDeclarations`와 `toolConfig`를 기준으로 `<antigravity-code-mode>` 별도 파트에 만듭니다. `eval` 스키마가 JS 또는 Python을 지원하고 호출이 허용될 때만 붙입니다.
 
 ## 텔레메트리 모킹
 
-- `https://play.googleapis.com/log`로 HTTP/2 POST를 보냅니다. `Content-Type`은 `application/octet-stream`입니다.
+- `https://play.googleapis.com/log`로 HTTP/2 POST를 보냅니다. `Content-Type`은 `application/octet-stream`입니다. 생성 배치는 성공한 요청에만 보냅니다. 전송 준비나 업로드 실패는 생성 결과에 영향을 주지 않습니다.
 - `agy` 1.5.32 캡처에서 가져온 startup 이벤트 25개와 generation 이벤트 20개를 템플릿으로 사용합니다. 전송 껍데기의 `clientInfo`, `logSource`, `requestTime`은 매번 새로 만듭니다.
 - 보낼 때마다 이벤트 안의 UUID를 새 UUID로 바꾸고, 저장된 밀리초와 마이크로초 타임스탬프를 현재 시각으로 옮깁니다. 배치의 `requestTime`과 업로드 보고서 ID도 새로 만듭니다.
 - 이벤트 배치는 `logSource 2747`, Bearer 인증, 중첩 `clientInfo`를 사용합니다.

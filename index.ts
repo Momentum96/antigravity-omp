@@ -4,7 +4,8 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { z } from "zod";
 import { antigravityOAuth, CCPA_ENDPOINT, isAntigravityTokenRequest, isAntigravityUserinfoRequest, PROVIDER_ID } from "./auth";
-import { clearNativeControlState, type NativeControlEvent, warmNativeControlPlane } from "./native-control";
+import { clearNativeControlState, type NativeControlCredentials, type NativeControlEvent, warmNativeControlPlane } from "./native-control";
+import { tokenExpiryMs } from "./native-config-store";
 import { clearNativeModels, discoverNativeModels, type NativeModelSpec } from "./native-models";
 import { sendNativeTelemetry } from "./native-telemetry";
 import { nativeAgentRequest, type ProtocolContext } from "./protocol";
@@ -17,7 +18,21 @@ const apiKey = z.object({
   projectId: z.string().optional(),
   email: z.string().optional(),
   accountId: z.string().optional(),
+  expiresAt: z.number().optional(),
+  expires: z.number().optional(),
 });
+
+function discoveryExpiry(key: string): number | undefined {
+  // OAuthAccess exposes the deadline only through the provider's serialized key.
+  if (!key.trimStart().startsWith("{")) return undefined;
+  try {
+    const parsed = apiKey.safeParse(JSON.parse(key)).data;
+    return tokenExpiryMs(parsed?.expiresAt ?? parsed?.expires);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return undefined;
+  }
+}
 
 type RosterModel = Pick<NativeModelSpec, "id" | "name" | "baseUrl" | "input" | "cost" | "contextWindow" | "maxTokens"> & {
   reasoning?: boolean;
@@ -96,15 +111,18 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     // ModelRegistry only passes its preferred key to custom managers. Once it
     // supplies the session context, resolve every signed-in account instead.
     const accountSource = auth;
-    const accounts: { token: string; projectId?: string | undefined; account: string | undefined }[] = [];
+    const accounts: (NativeControlCredentials & { account: string | undefined })[] = [];
     for (const result of (await accountSource?.accessAll(PROVIDER_ID)) ?? []) {
       // Do not replace an authoritative catalog with a partial account union.
       if (!result.ok) throw new Error("Could not resolve all Antigravity discovery accounts.");
-      accounts.push({ token: result.accessToken, projectId: result.projectId, account: oauthAccountKey(result) });
+      accounts.push({
+        token: result.accessToken, projectId: result.projectId, account: oauthAccountKey(result),
+        expiresAt: discoveryExpiry(result.apiKey),
+      });
     }
     if (key && accounts.length === 0) {
-      const { token, projectId, accountId, email } = apiKey.parse(JSON.parse(key));
-      accounts.push({ token, projectId, account: accountId ?? email ?? projectId });
+      const { token, projectId, accountId, email, expiresAt, expires } = apiKey.parse(JSON.parse(key));
+      accounts.push({ token, projectId, account: accountId ?? email ?? projectId, expiresAt: tokenExpiryMs(expiresAt ?? expires) });
     }
     if (released) return [];
     const activeFetch = globalThis.fetch;

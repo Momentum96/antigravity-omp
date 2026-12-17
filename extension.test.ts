@@ -44,8 +44,8 @@ function okGeneration() {
   );
 }
 
-function fixtureKey(token: string) {
-  return JSON.stringify({ token, projectId: "roster-test-project" });
+function fixtureKey(token: string, projectId = "roster-test-project") {
+  return JSON.stringify({ token, projectId });
 }
 
 test.each(["initial", "recovery"].flatMap((phase) => [false, true].map((shutdown) => ({ phase, shutdown }))))(
@@ -69,7 +69,7 @@ test.each(["initial", "recovery"].flatMap((phase) => [false, true].map((shutdown
   const pending = generate(model, {
     signal: fixture.signal,
     apiKey: async ({ error }) => {
-      if (!error && phase === "recovery") return fixtureKey("fixture-account-token");
+      if (!error && phase === "recovery") return fixtureKey("fixture-account-token", "fixture-project");
       recovering.resolve();
       await release.promise;
       return fixtureKey("recovered-owner-token");
@@ -534,13 +534,15 @@ test("unions live selectors without borrowing an account's wire rows", async () 
   expect(privateModel).toMatchObject({
     name: "Account B only", contextWindow: 12345, maxTokens: 4567, accountAccess: { "account-b": {} },
   });
-  const b = nativeWireModel("Bearer account-b-token", model);
+  const accountB = { token: "account-b-token", projectId: "project-b" };
+  const b = nativeWireModel(accountB, model);
   const high = THINKING_EFFORTS.find((effort) => effort === "high");
   if (!high) throw new Error("Missing high thinking effort");
   const wireId = resolveWireModelId(b, high);
   expect(wireId).toBe("gemini-3.8-flash-low");
-  expect(nativeModelDetails("Bearer account-b-token", wireId).model).toBe("B_LOW");
-  expect(() => nativeWireModel("Bearer account-a-token", privateModel)).toThrow("does not advertise private-selector");
+  expect(nativeModelDetails(accountB, wireId).model).toBe("B_LOW");
+  expect(() => nativeWireModel({ token: "account-a-token", projectId: "project-a" }, privateModel))
+    .toThrow("does not advertise private-selector");
 });
 
 test.each([false, true])("unions public effort tiers while retaining each account's wire capabilities (reverse=%s)", async (reverse) => {
@@ -712,8 +714,9 @@ test("(roster boundary) probes, writes the hooked trajectory ACL and generates a
   globalThis.fetch = Object.assign(receiver, { preconnect: original.preconnect });
   try {
     const first = await generate(customModel, options(customModel.baseUrl));
-    expect(nativeWireModel(`Bearer ${token}`, customModel).baseUrl).toBe(customModel.baseUrl);
-    expect(nativeWireModel(`Bearer ${token}`, { ...customModel, baseUrl: customOrigin }).requestModelId).toBe("gemini-3.8-flash-low");
+    const account = { token, projectId: "roster-test-project" };
+    expect(nativeWireModel(account, customModel).baseUrl).toBe(customModel.baseUrl);
+    expect(nativeWireModel(account, { ...customModel, baseUrl: customOrigin }).requestModelId).toBe("gemini-3.8-flash-low");
     const second = await generate(model, options(model.baseUrl));
     const acl = { authorization: `Bearer ${token}`, method: "POST", body: JSON.stringify({ trajectoryId }) };
     expect(requests).toEqual([
@@ -756,7 +759,7 @@ test.each(["cold", "refreshed"])("(roster boundary) uses only the caller transpo
       return auth === "Bearer fixture-account-token" ? new Response(null, { status: 401 }) : okGeneration();
     },
   });
-  const expectedReports = scenario === "refreshed" ? 2 : 1;
+  const expectedReports = 1;
   const uploaded = Promise.withResolvers<void>();
   let reports = 0;
   const original = globalThis.fetch;
@@ -766,7 +769,8 @@ test.each(["cold", "refreshed"])("(roster boundary) uses only the caller transpo
       throw new Error("The caller transport did not authorize this request");
     }, { preconnect: original.preconnect });
     const result = await generate(model, {
-      apiKey: ({ error }) => fixtureKey(!error && scenario === "refreshed" ? "fixture-account-token" : token),
+      apiKey: ({ error }) => !error && scenario === "refreshed"
+        ? fixtureKey("fixture-account-token", "fixture-project") : fixtureKey(token),
       fetch(input, init) {
         const url = input instanceof Request ? input.url : String(input);
         const auth = new Headers(init?.headers).get("authorization");
@@ -783,7 +787,10 @@ test.each(["cold", "refreshed"])("(roster boundary) uses only the caller transpo
     ];
     // Upload reports are asynchronous. Only the authenticated batches bracket generation.
     expect(calls.filter(({ auth }) => auth !== null).map(({ url, auth }) => [auth, url])).toEqual([
-      ...(scenario === "refreshed" ? invocation("Bearer fixture-account-token") : []),
+      ...(scenario === "refreshed" ? [
+        ["Bearer fixture-account-token", `${model.baseUrl}${aclPath}`],
+        ["Bearer fixture-account-token", `${model.baseUrl}${generationPath}`],
+      ] : []),
       ...[`${model.baseUrl}${probePath}`, ...controls].map((url) => [`Bearer ${token}`, url]),
       ...invocation(`Bearer ${token}`),
     ]);
@@ -887,7 +894,7 @@ test.each([
   };
   for (const reasoning of THINKING_EFFORTS.filter((effort) => effort === "high" || effort === "xhigh")) {
     const result = await generate(model, {
-      apiKey: fixtureKey("hydrogen-fixture-token"), reasoning,
+      apiKey: fixtureKey("hydrogen-fixture-token", "hydrogen-project"), reasoning,
       fetch: fixtureFetch({ tokens: ["hydrogen-fixture-token"], receive: fetcher }),
     });
     expect(result.stopReason).toBe("stop");
