@@ -17,10 +17,11 @@
 
 ## Reference versions
 
-The installed agy 1.5.32 binary and the nine audited 1.5.31 platform binaries yield the [same ClientHello profile](#tls-profile-and-build). Their versions and changelists differ. Earlier references are listed by SHA-256:
+The installed agy 1.6.0 binary, the previous 1.5.32 binary and the nine audited 1.5.31 platform binaries yield the [same ClientHello profile](#tls-profile-and-build). Their versions and changelists differ. A live 1.6.0 capture also matches the CCPA headers, endpoints, generation request shape, tool declarations, telemetry framing and 1024-byte gzip threshold below; the generation request did not add fields. Earlier references are listed by SHA-256:
 
 | Version | Reference | SHA-256 |
 | --- | --- | --- |
+| 1.6.0 | macOS arm64 identity, cl `1046865824` | `9889c696113f356c7e76061a569c38a992d375c55b611a27b4081a3f8ca74a4f` |
 | 1.5.31 | macOS arm64 identity | `e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8` |
 | 1.5.29 | Protocol observations | `73515a20ad4c9902aabf1bb2198099eaf1d9b5d96b700c96d16dbc166a1093a4` |
 | 1.5.27 | Transport analysis | `55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3` |
@@ -46,9 +47,9 @@ X-Aicode-Account-Track: consumer
 
 If set, `PI_AGY_PATH` selects the only candidate. Otherwise the resolver checks `PATH`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then `~/.omp/antigravity-cli/bin/<version>/agy` in descending version order. On Windows it looks for `agy.exe`.
 
-The resolver scans 4 MiB chunks with a 256-byte overlap without executing agy. It looks back up to 64 bytes from `\r\x1a ,9F<SCRIPT<IFRAMERar!` for a newline-terminated, NUL-padded version. This anchor excludes earlier decoy versions. Only if the anchor yields no version does the resolver use a standalone semver followed by `\n\0\0`. The changelist comes from `googlefile:/google_src/files/<changelist>/depot/google3` or the diagnostic `changelist <cl> with baseline ...`.
+The resolver scans 4 MiB chunks with a 1152-byte overlap without executing agy. It looks back up to 1024 bytes from `<SCRIPT<IFRAMERar!` for a newline-terminated, NUL-padded version; agy 1.5.x places the version directly before `\r\x1a ,9F<SCRIPT<IFRAMERar!`, while agy 1.6.0 separates it from the anchor with table data. This anchor excludes earlier decoy versions. Only if the anchor yields no version does the resolver use a standalone semver followed by `\n\0\0`. The changelist comes from `googlefile:/google_src/files/<changelist>/depot/google3` or the diagnostic `changelist <cl> with baseline ...`.
 
-The resolver caches each valid pair by path and `dev:ino:ctimeNs:mtimeNs:size`. If no candidate provides both values, the User-Agent falls back to `1.5.32` and `1045645575`. The fallback does not supply a TLS profile. Building the sidecar still requires a supported agy binary.
+The resolver caches each valid pair by path and `dev:ino:ctimeNs:mtimeNs:size`. If no candidate provides both values, the User-Agent falls back to `1.6.0` and `1046865824`. The fallback does not supply a TLS profile. Building the sidecar still requires a supported agy binary.
 
 ### Historical 1.5.9 to 1.5.12 differences
 

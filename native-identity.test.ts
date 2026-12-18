@@ -78,10 +78,23 @@ test("ignores earlier decoy version markers before the anchored build version", 
   expect(antigravityUserAgent()).toBe(expectedUserAgent("1.5.31", "1044443475"));
 });
 
+test("reads the 1.6 layout where the version is separated from the anchor table", () => {
+  directory ??= mkdtempSync(join(tmpdir(), "agy-identity-"));
+  const path = join(directory, "split-table.agy");
+  writeFileSync(path, Buffer.from(
+    "prefix\x00-----false1.6.0\n\x00\xe0\xff\xf8\x01\x00\x00\xd8\xff\xdf\x01\x00" +
+      "Date: \x00\x00\x00\x0c\x1d1Hb<TABLE<STYLE<TITLE\r\x1a ,9F<SCRIPT<IFRAMERar!\x1a\x07\x00deepen shallow\x00\x00" +
+      "googlefile:/google_src/files/1046865824/depot/google3",
+    "latin1",
+  ));
+  process.env.PI_AGY_PATH = path;
+  expect(antigravityUserAgent()).toBe(expectedUserAgent("1.6.0", "1046865824"));
+});
+
 test("falls back to a last-known consumer identity when no readable binary matches", () => {
   const path = fixture("9.8.7", "1234567890");
   process.env.PI_AGY_PATH = path;
   writeFileSync(path, "not an agy binary");
   expect(resolveNativeClientBinary()).toBeUndefined();
-  expect(antigravityUserAgent()).toBe(expectedUserAgent("1.5.32", "1045645575"));
+  expect(antigravityUserAgent()).toBe(expectedUserAgent("1.6.0", "1046865824"));
 });

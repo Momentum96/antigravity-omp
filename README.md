@@ -24,7 +24,7 @@ OMP를 다시 시작하고 `/login`에서 Google Antigravity에 로그인한 뒤
 ## 클라이언트 신원 모킹
 
 - User-Agent는 선택한 `agy` 바이너리에서 버전과 changelist를 읽어 `antigravity/cli/<version> (aidev_client; os_type=<os>; arch=<arch>; cl=<changelist>; auth_method=consumer)` 형식으로 만듭니다.
-- 바이너리에서 버전과 changelist를 찾지 못하면 `1.5.32`와 `1045645575`를 사용합니다.
+- 바이너리에서 버전과 changelist를 찾지 못하면 `1.6.0`과 `1046865824`를 사용합니다.
 - User-Agent에 telemetry 속성을 붙이지 않습니다.
 - 모든 CCPA와 AICode 요청에 `X-Aicode-Account-Track: consumer`를 넣습니다.
 - 생성 요청에는 모델 헤더나 호출 헤더의 `X-Goog-Request-Reason`과 `X-Goog-User-Project`만 선택적으로 넘깁니다. `X-Aicode-Account-Track`과 인증 헤더는 호출자가 바꾸지 못합니다.

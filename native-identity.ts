@@ -15,17 +15,24 @@ export interface NativeClientBinary {
 // Used only when no readable local agy binary can be located. Keep in sync
 // with the newest audited consumer identity when updating this fallback.
 const FALLBACK_IDENTITY: NativeClientIdentity = {
-  version: "1.5.32",
-  cl: "1045645575",
+  version: "1.6.0",
+  cl: "1046865824",
 };
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
-const OVERLAP_BYTES = 256;
+// The version sits up to ~540 bytes before the anchor in agy 1.6.0, so the
+// overlap must cover the whole lookback window plus the anchor itself.
+const VERSION_LOOKBACK_BYTES = 1024;
+const OVERLAP_BYTES = VERSION_LOOKBACK_BYTES + 128;
 
 // The embedded CLI version is a standalone string literal followed by a
 // NUL-aligned string table; the build changelist also appears as a source path.
 const VERSION_MARKER = "\n\u0000\u0000";
-const VERSION_ANCHOR = "\r\u001a ,9F<SCRIPT<IFRAMERar!";
+// agy 1.5.x places the version directly before
+// `\r\x1a ,9F<SCRIPT<IFRAMERar!`; agy 1.6.0 splits that table, leaving the
+// version separated from `<SCRIPT<IFRAMERar!` by binary table data.
+const VERSION_ANCHOR = "<SCRIPT<IFRAMERar!";
+const ANCHORED_VERSION_PATTERN = /(?<![0-9.])([0-9]+\.[0-9]+\.[0-9]+)\n/g;
 const SEMVER_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+$/;
 const CL_PATTERNS = [
   /googlefile:\/google_src\/files\/([0-9]+)\/depot\/google3/,
@@ -35,16 +42,16 @@ const CL_PATTERNS = [
 function extractAnchoredVersion(text: string): string | undefined {
   let anchor = text.indexOf(VERSION_ANCHOR);
   while (anchor !== -1) {
-    const start = Math.max(0, anchor - 64);
-    let end = anchor;
-    while (end > start && text.charCodeAt(end - 1) === 0) end--;
-    if (end > start && text.charCodeAt(end - 1) === 10) {
-      end--;
-      let semverStart = end;
-      while (semverStart > start && /[0-9.]/.test(text.charAt(semverStart - 1))) semverStart--;
-      const candidate = text.slice(semverStart, end);
-      if (SEMVER_PATTERN.test(candidate)) return candidate;
+    const window = text.slice(Math.max(0, anchor - VERSION_LOOKBACK_BYTES), anchor);
+    ANCHORED_VERSION_PATTERN.lastIndex = 0;
+    let candidate: string | undefined;
+    for (let match = ANCHORED_VERSION_PATTERN.exec(window); match; match = ANCHORED_VERSION_PATTERN.exec(window)) {
+      const version = match[1];
+      if (version && window.charCodeAt(match.index + match[0].length) === 0 && SEMVER_PATTERN.test(version)) {
+        candidate = version;
+      }
     }
+    if (candidate) return candidate;
     anchor = text.indexOf(VERSION_ANCHOR, anchor + VERSION_ANCHOR.length);
   }
   return undefined;
