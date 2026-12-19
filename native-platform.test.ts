@@ -49,6 +49,30 @@ test("rejects unsupported binary formats loudly", () => {
   expect(result.stderr).toContain("unsupported TLS shape: requires Mach-O");
 });
 
+test("amd64 scanners skip immediates nested in other instructions", () => {
+  const profileDir = fileURLToPath(new URL("./native-tls-profile", import.meta.url));
+  const script = [
+    "import json, sys",
+    `sys.path.insert(0, ${JSON.stringify(profileDir)})`,
+    "from inspect_tls import Amd64Ops",
+    "class FakeBinary:",
+    "    def raw(self, name):",
+    '        return bytes.fromhex("e8 a6 4b bb ff 0f b7 44 24 08 48 ba 04 08 03 04 07 08 05 08 48 89 50 06 66 c7 00 04 09 c7 40 02 05 09 06 09"), 0x1000',
+    "ops = Amd64Ops(FakeBinary())",
+    "print(json.dumps({",
+    '    "movabs": [[pc, reg, hex(v)] for pc, reg, v in ops.movabs("x")],',
+    '    "stores": [[pc, hex(v), sz] for pc, v, sz, *_ in ops.imm_stores("x")],',
+    "}))",
+  ].join("\n");
+  const result = spawnSync(python, ["-B", "-c", script], { encoding: "utf8" });
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({
+    movabs: [[0x100a, 2, "0x805080704030804"]],
+    stores: [[0x1018, "0x904", 2], [0x101d, "0x9060905", 4]],
+  });
+});
+
 test.skipIf(!platformRoot)("extracts identical TLS profiles and identities from all platform binaries", () => {
   const fixtures = platformBinaries();
   expect(fixtures.length).toBeGreaterThan(0);
