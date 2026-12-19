@@ -1,10 +1,10 @@
 import { ConfigurationError, GoogleApiError } from "@oh-my-pi/pi-ai/error";
-import { extractGoogleErrorMessage } from "@oh-my-pi/pi-ai/providers/google-shared";
 import type { FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { collapseVariants, type EffortVariantFamily } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { THINKING_EFFORTS, type Effort } from "@oh-my-pi/pi-catalog/effort";
 import { z } from "zod";
 import { antigravityApiHeaders, CCPA_ENDPOINT, PROVIDER_ID } from "./auth";
+import { googleErrorMessage } from "./google-error";
 import { scheduleExpiry } from "./native-config-store";
 
 // ModelDetails -> ModelInfo, agy 1.5.27 at 0x101096e10. Keep the native
@@ -260,7 +260,7 @@ async function fetchRoster(
       const text = await response.text().catch(() => "");
       // A diagnostic timeout does not supersede the auth status already received.
       cancellation.throwIfAborted();
-      const detail = extractGoogleErrorMessage(text, response.status, response.headers.get("content-type"));
+      const detail = googleErrorMessage(text, response);
       throw new GoogleApiError(`${message}: ${detail}`, response.status, { headers: response.headers });
     }
     await response.body?.cancel();

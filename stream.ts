@@ -27,7 +27,6 @@ import {
   CONTINUATION_MAX_ATTEMPTS,
   consumeGoogleStream,
   EMPTY_STREAM_BASE_DELAY_MS,
-  extractGoogleErrorMessage,
   followGoogleContinuations,
   googleStreamRequestId,
   hasMeaningfulGoogleContent,
@@ -58,6 +57,7 @@ import { fetchWithRetry, getLogsDir, isBunTestRuntime, logger, readSseJson } fro
 import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { z } from "zod";
 import { antigravityApiHeaders } from "./auth";
+import { googleErrorMessage } from "./google-error";
 import { nativeToolView, standaloneCodeMode } from "./native-code-mode";
 import { tokenExpiryMs } from "./native-config-store";
 import { warmNativeControlPlane, writeTrajectoryAcls } from "./native-control";
@@ -823,7 +823,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
             const text = await response.text().catch(() => "");
             signal.throwIfAborted();
             throw new AIError.GoogleApiError(
-              `Cloud Code Assist API error (${response.status}): ${extractGoogleErrorMessage(text, response.status, response.headers.get("content-type"))}`,
+              `Cloud Code Assist API error (${response.status}): ${googleErrorMessage(text, response)}`,
               response.status,
               { headers: response.headers },
             );
