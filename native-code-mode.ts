@@ -1,13 +1,13 @@
 import { z } from "zod";
 import { toolModes } from "./wire";
 
-const declaration = z.object({
+const declaration = z.looseObject({
   name: z.string(),
   description: z.string().optional(),
   parameters: z.unknown().optional(),
   parametersJsonSchema: z.unknown().optional(),
 });
-const advertisedTools = z.array(z.object({ functionDeclarations: z.array(declaration).optional() })).optional();
+const advertisedTools = z.array(z.looseObject({ functionDeclarations: z.array(declaration).optional() })).optional();
 const toolConfig = z.object({
   functionCallingConfig: z.object({
     mode: z.union([z.string(), z.number()]),
@@ -30,14 +30,37 @@ function supportsLanguage(schema: unknown, language: "js" | "py"): boolean {
   return false;
 }
 
+const catalogLine = /^Session tool names: ([^\r\n]+)\.$/m;
+
+export function sessionTools(description: string) {
+  return description.startsWith("One cell per call;")
+    ? catalogLine.exec(description)?.[1]?.split(", ") ?? [] : [];
+}
+
 // Inventory lists all declarations. Guidance uses only the tools callable on this turn.
-export function nativeToolView(request: object, hostName: (wireName: string) => string) {
+export function nativeToolView(
+  request: object,
+  hostName: (wireName: string) => string,
+  wireName: (name: string) => string,
+) {
   const tools = advertisedTools.safeParse("tools" in request ? request.tools : undefined);
   const declarations = tools.success
     ? (tools.data ?? []).flatMap(({ functionDeclarations }) => functionDeclarations ?? [])
     : undefined;
+  // Project only the parsed copy so extension-owned payloads remain untouched.
+  let projected;
+  for (const tool of declarations ?? []) {
+    if (hostName(tool.name) !== "eval" || !tool.description) continue;
+    const names = sessionTools(tool.description);
+    if (!names.length) continue;
+    const line = "Session tool names: " + names.map(wireName).join(", ") + ".";
+    const description = tool.description.replace(catalogLine, () => line);
+    if (description === tool.description) continue;
+    tool.description = description;
+    projected = tools.data;
+  }
   const config = toolConfig.safeParse("toolConfig" in request ? request.toolConfig : undefined);
-  if (!declarations || !config.success) return { declarations, guidance: "" };
+  if (!declarations || !config.success) return { declarations, projected, guidance: "" };
   const calling = config.data?.functionCallingConfig;
   let allowed: readonly string[] | undefined;
   if (calling) {
@@ -45,20 +68,21 @@ export function nativeToolView(request: object, hostName: (wireName: string) => 
     const mode = typeof calling.mode === "string" ? toolModes[calling.mode] : calling.mode;
     if (mode === toolModes.ANY || mode === toolModes.VALIDATED) {
       if (calling.allowedFunctionNames?.length) allowed = calling.allowedFunctionNames;
-    } else if (mode !== toolModes.AUTO) return { declarations, guidance: "" };
+    } else if (mode !== toolModes.AUTO) return { declarations, projected, guidance: "" };
   }
   const direct = new Map<string, z.infer<typeof declaration>>();
   for (const tool of declarations) {
     if (allowed && !allowed.includes(tool.name)) continue;
-    const host = hostName(tool.name);
-    // Contracted tools list their native route before their full host route.
-    if (!direct.has(host)) direct.set(host, tool);
+    direct.set(hostName(tool.name), tool);
   }
-  return { declarations, guidance: codeModeGuidance(direct, allowed === undefined) };
+  return { declarations, projected, guidance: codeModeGuidance(direct, allowed === undefined, wireName) };
 }
 
-/** Adapt Superkit's code-mode guidance to outer wire names and the host's inner tool catalog. */
-function codeModeGuidance(direct: ReadonlyMap<string, z.infer<typeof declaration>>, unrestricted: boolean): string {
+function codeModeGuidance(
+  direct: ReadonlyMap<string, z.infer<typeof declaration>>,
+  unrestricted: boolean,
+  wireName: (name: string) => string,
+): string {
   const cell = direct.get("eval");
   if (!cell) return "";
   const schema = cellSchema.safeParse(cell.parametersJsonSchema ?? cell.parameters);
@@ -68,9 +92,11 @@ function codeModeGuidance(direct: ReadonlyMap<string, z.infer<typeof declaration
   const python = supportsLanguage(language, "py");
   if (!js && !python) return "";
 
-  const catalog = unrestricted && cell.description?.startsWith("One cell per call;")
-    ? /^Session tool names: ([^\r\n]+)\.$/m.exec(cell.description)?.[1]?.split(", ") : undefined;
-  const bridge = (name: string) => direct.has(name) || catalog?.includes(name);
+  const catalog = unrestricted ? sessionTools(cell.description ?? "") : [];
+  const bridge = (host: string) => direct.get(host)?.name ?? (catalog.includes(wireName(host)) ? wireName(host) : undefined);
+  const read = bridge("read");
+  const command = bridge("bash");
+  const task = bridge("task");
   const worker = direct.get("task")?.name;
   const checklist = direct.get("todo")?.name;
   const shell = direct.get("bash")?.name;
@@ -81,7 +107,7 @@ function codeModeGuidance(direct: ReadonlyMap<string, z.infer<typeof declaration
   const name = cell.name;
   const lines = [
     "<antigravity-code-mode>",
-    `Use ${name} for ordinary tool calls starting with the first call on the first turn, even for a single read or search. Use await tool["name"](args) with host tool names and schemas from the session catalog, not outer aliases. Return only what you need.`,
+    `Use ${name} for ordinary tool calls starting with the first call on the first turn, even for a single read or search. Use await tool["name"](args) with the same tool names and argument schemas as the session catalog. Use those names in both JS and Python. Return only what you need.`,
     python && js
       ? 'Use language="js" by default for all bridge calls. Use language="py" only when the work needs a Python library, API, or existing Python kernel state.'
       : `Use language="${js ? "js" : "py"}" for bridge calls.`,
@@ -89,14 +115,14 @@ function codeModeGuidance(direct: ReadonlyMap<string, z.infer<typeof declaration
   if (js) {
     lines.push(
       `In JS ${name}, create a fresh signal per operation and pass it in the second argument. Use AbortController or AbortSignal.any() to cancel unnecessary work. Settle cancelled calls, preserve required evidence and never race mutations.`,
-      bridge("read")
-        ? 'JS read returns .text, not .content. Example: print((await tool["read"]({path: "README.md", i: "Reading project overview"}, {signal: AbortSignal.timeout(10000)})).text);'
+      read
+        ? `JS ${read} returns .text, not .content. Example: print((await tool["${read}"]({path: "README.md", i: "Reading project overview"}, {signal: AbortSignal.timeout(10000)})).text);`
         : 'JS example: await tool["name"](args, {signal: AbortSignal.timeout(10000)})',
     );
   }
-  if (bridge("bash")) lines.push(`Read mounted command help with await tool.bash({"command": "<name> --help"}) inside ${name}.`);
-  if (bridge("task")) {
-    lines.push(`Async workers: await tool.task(args) in ${name}. For usage accounting, run blocking workers only via ${worker ? `top-level ${worker}` : "a top-level worker tool"}. If unavailable, never substitute ${name}.`);
+  if (command) lines.push(`Read mounted command help with await tool.${command}({"command": "<name> --help"}) inside ${name}.`);
+  if (task) {
+    lines.push(`Async workers: await tool.${task}(args) in ${name}. For usage accounting, run blocking workers only via ${worker ? `top-level ${worker}` : "a top-level worker tool"}. If unavailable, never substitute ${name}.`);
     if (worker && python && process.platform === "win32") {
       lines.push(`On Windows, finish the Python cell before passing kernel-defined tools to a worker via top-level ${worker} with \`tools\`. A running cell cannot serve those tools.`);
     }

@@ -50,7 +50,7 @@ async function send(
   return { ...request, systemInstruction: instruction.parse(request.systemInstruction) };
 }
 
-test("uses native outer names and host bridge names without changing user or project text", async () => {
+test("uses the same aliases for direct and bridge calls without changing user or project text", async () => {
   const tools = ["task", "todo", "bash", "read", "edit", "write"].map((name) => ({
     name, description: name, parameters: { type: "object" as const },
   }));
@@ -63,7 +63,7 @@ test("uses native outer names and host bridge names without changing user or pro
   expect(parts).toEqual([{ text: project }, { text: expect.stringMatching(/^<antigravity-code-mode>\n[\s\S]*\n<\/antigravity-code-mode>$/) }]);
   const text = parts[1]?.text;
   expect(text).not.toMatch(/\beval\b/);
-  for (const name of ["run_workflow", "invoke_subagent", "update_steps", "run_command", "tool.task", "tool.bash", 'tool["read"]']) {
+  for (const name of ["run_workflow", "top-level invoke_subagent", "update_steps", "run_command", "tool.invoke_subagent", "tool.run_command", 'tool["read_file"]']) {
     expect(text).toContain(name);
   }
   expect(text?.match(/language="\w+"/g)).toEqual(['language="js"', 'language="py"']);
@@ -91,9 +91,9 @@ test.each([
   const updated = request.systemInstruction.parts;
   expect(updated).toEqual([{ text: project }, { text: expect.any(String), metadata: "keep" }]);
   expect(updated[1]?.text.match(/language="\w+"/g)).toEqual([`language="${kernel}"`]);
-  expect(updated[1]?.text.includes('tool["read"]')).toBe(kernel === "js");
-  expect(updated[1]?.text).toContain("tool.bash");
-  expect(updated[1]?.text).not.toContain("invoke_subagent");
+  expect(updated[1]?.text.includes('tool["read_file"]')).toBe(kernel === "js");
+  expect(updated[1]?.text).toContain("tool.run_command");
+  expect(updated[1]?.text).not.toContain("top-level invoke_subagent");
   expect(parts).toEqual(before);
   const replay = await send([cell], { onPayload: (payload) => ({ ...envelope.parse(payload), request }) });
   expect(replay.systemInstruction).toEqual(request.systemInstruction);
@@ -121,7 +121,7 @@ test.each([
   if (!callable) expect(parts).toEqual([{ text: project }]);
   else {
     expect(parts[1]?.text).toContain("run_workflow");
-    expect(parts[1]?.text).not.toMatch(/tool\.bash|tool\.task|run_command/);
+    expect(parts[1]?.text).not.toMatch(/tool\.bash|tool\.task|run_command|invoke_subagent/);
   }
 });
 

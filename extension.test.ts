@@ -24,7 +24,7 @@ const cases: { id: string; choice?: ToolChoice; modelProvider?: string; mode?: s
     id: "claude-sonnet-5-5",
     choice: { type: "function", name: "read" },
     mode: "ANY",
-    names: ["read_file", "read"],
+    names: ["read_file"],
   },
   { id: "claude-sonnet-4-6", choice: "auto", mode: "AUTO" },
 ];
@@ -469,7 +469,7 @@ test.each(cases)(
         wire.request.tools?.flatMap((tool) =>
           tool.functionDeclarations.map((declaration) => declaration.name),
         ),
-      ).toEqual(["inspect", "read_file", "read"]);
+      ).toEqual(["inspect", "read_file"]);
       expect(wire.request.tools?.[0]?.functionDeclarations).toEqual([
         {
           name: "inspect",

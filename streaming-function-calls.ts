@@ -3,7 +3,7 @@ import type { Content, GenerateContentResponse } from "@oh-my-pi/pi-ai/providers
 import { z } from "zod";
 
 type ContentPart = NonNullable<Content["parts"]>[number];
-type StreamingCall = NonNullable<ContentPart["functionCall"]> & { partialArgs?: unknown; willContinue?: unknown };
+export type StreamingCall = NonNullable<ContentPart["functionCall"]> & { partialArgs?: unknown; willContinue?: unknown };
 type PathKey = string | number;
 type ArgumentLeaf = { value: string | number | boolean | null; open: boolean };
 type ArgumentBranch = { kind: "object" | "array"; fields: Map<PathKey, ArgumentBranch | ArgumentLeaf> };
@@ -120,14 +120,18 @@ type PendingCall = { name: string; arguments: ArgumentBranch; signature?: string
 export class StreamingFunctionCalls {
   #pending = new Map<string | undefined, PendingCall>();
 
-  receive(response: GenerateContentResponse): void {
+  receive(response: GenerateContentResponse, restore: (call: StreamingCall) => void): void {
     const content = response.candidates?.[0]?.content;
     if (!content?.parts?.some((part) => part.functionCall)) return;
     content.parts = content.parts.flatMap((part) => {
       const call = part.functionCall;
       if (!call) return [part];
       const complete = this.#assembleCall(part, call);
-      if (complete) return [complete];
+      if (complete?.functionCall) {
+        // Restore once before the SDK builds partial, delta and terminal events.
+        restore(complete.functionCall);
+        return [complete];
+      }
       if (part.text === undefined) return [];
       // A wire part carrying text is still visible while its call is pending.
       const { functionCall: _call, thoughtSignature: _signature, ...text } = part;

@@ -12,14 +12,10 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getSupportedEfforts, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { z } from "zod";
 import { fixtureFetch, fixtureRoster, loadExtension, loopbackJson } from "./extension-fixture";
 import { rememberNativeModels } from "./native-models";
 import { API_ID } from "./stream";
-import { toolContracts } from "./tool-contracts";
 import { antigravityFetch } from "./transport";
 import { envelope } from "./wire";
 
@@ -505,7 +501,7 @@ test.each([
           functionCall: { id: "call/one", name: "inspect", args: { type: "object" } },
           thoughtSignature: "Y2FsbA==",
         },
-        { functionCall: { id: "call/two", name: "read", args: {} } },
+        { functionCall: { id: "call/two", name: "read_file", args: {} } },
       ],
     },
     {
@@ -519,7 +515,7 @@ test.each([
             parts: [{ inlineData: { mimeType: image.mimeType, data: image.data } }],
           },
         },
-        { functionResponse: { id: "call/two", name: "read", response: { error: "" } } },
+        { functionResponse: { id: "call/two", name: "read_file", response: { error: "" } } },
       ],
     },
   ]);
@@ -612,7 +608,7 @@ test.each([
       role: "model",
       parts: [
         { text: "done" },
-        { functionCall: { id: "call", name: "read", args: {} }, ...(unsignedSignature ? { thoughtSignature: unsignedSignature } : {}) },
+        { functionCall: { id: "call", name: "read_file", args: {} }, ...(unsignedSignature ? { thoughtSignature: unsignedSignature } : {}) },
         { functionCall: { id: "second", name: "inspect", args: {} } },
       ],
     },
@@ -741,8 +737,6 @@ test.each([
     const shellDescription = "Run a shell command with the current session policy.";
     const reasoning = THINKING_EFFORTS.find((effort) => effort === "high");
     if (!reasoning) throw new Error("Missing high thinking effort");
-    const read = toolContracts.find(({ hostName }) => hostName === "read")?.declaration;
-    if (!read) throw new Error("Missing native read declaration");
     const { body, result } = await capture(
       {
         systemPrompt: [host, assignment],
@@ -789,8 +783,7 @@ test.each([
       functionDeclarations.map(({ name, description }) => [name, description]),
     );
     expect(declarations).toEqual([
-      [read.name, read.description],
-      ["read", "Read paths including xd://"],
+      ["read_file", "Read paths including xd://"],
       ["run_command", shellDescription],
     ]);
     const { parts: [{ text }] } = z
@@ -849,9 +842,6 @@ test("keeps declarations, history, paired results and choice consistent across a
   const native = [
     "read_file", "run_command", "run_workflow", "update_steps", "write_file", "edit_file", "invoke_subagent", "search_web", "ask_question", "apply_patch", "inspect", "mcp__server__read",
   ];
-  const historical = [
-    "read", "run_command", "run_workflow", "update_steps", "write", "edit_file", "invoke_subagent", "search_web", "ask_question", "apply_patch", "inspect", "mcp__server__read",
-  ];
   const args = { name: "read", text: "bash read_file", nested: { tool: "write" } };
   const context: Context = {
     systemPrompt: ["Use read and bash; keep read_file as literal text."],
@@ -885,76 +875,48 @@ test("keeps declarations, history, paired results and choice consistent across a
   expect(body).toMatchObject({
     request: {
       systemInstruction: { role: "user", parts: [{ text: context.systemPrompt?.join("\n\n") }] },
-      tools: originals.flatMap((name, index) => {
-        const host = {
-          name: historical[index],
+      tools: native.map((name) => ({
+        functionDeclarations: [{
+          name,
           description: "read bash write are unchanged description text",
           parameters: { type: "OBJECT", properties: { read: { type: "STRING" } } },
-        };
-        if (name !== "read" && name !== "write") return [{ functionDeclarations: [host] }];
-        return [
-          {
-            functionDeclarations: [{
-              name: native[index],
-              description: expect.any(String),
-              parameters: { ...host.parameters, properties: expect.any(Object) },
-            }],
-          },
-          { functionDeclarations: [host] },
-        ];
-      }),
+        }],
+      })),
       contents: [
         { role: "user", parts: [{ text: "read write_file" }] },
-        { role: "model", parts: historical.map((name, index) => ({
+        { role: "model", parts: native.map((name, index) => ({
           functionCall: { id: `call/${index}`, name, args },
           thoughtSignature: "Y2FsbA==",
         })) },
-        { role: "model", parts: historical.map((name, index) => ({
+        { role: "model", parts: native.map((name, index) => ({
           functionResponse: { id: `call/${index}`, name, response: { output: "read bash read_file" } },
         })) },
       ],
-      toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["read_file", "read"] } },
+      toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["read_file"] } },
     },
   });
   expect(context).toEqual(before);
 });
 
 test.each([
-  { original: "read", native: "read_file" },
+  { original: "read", native: "read_file", args: { path: "notes.txt:raw" } },
   { original: "bash", native: "run_command" },
-  { original: "eval", native: "run_workflow" },
-  { original: "todo", native: "update_steps" },
-  { original: "write", native: "write_file" },
+  { original: "eval", native: "run_workflow", args: { language: "js", code: 'print("eval run_workflow");', title: "Run code", timeout: 30, reset: false } },
+  { original: "todo", native: "update_steps", args: { op: "done", task: "Keep todo update_steps literal", phase: "Verify" } },
+  { original: "write", native: "write_file", args: { path: "notes.txt", content: "text" } },
   { original: "edit", native: "edit_file" },
   { original: "task", native: "invoke_subagent" },
   { original: "web_search", native: "search_web" },
   { original: "ask", native: "ask_question" },
   { original: "apply_patch", native: "edit_file" },
-])("restores $native to $original in every partial, toolcall end and final result", async ({ original, native }) => {
-  const others = original === "eval"
-    ? { language: "js", code: 'print("eval run_workflow");', title: "Run code", timeout: 30, reset: false }
-    : original === "todo"
-      ? { op: "done", task: "Keep todo update_steps literal", phase: "Verify" }
-      : { path: "read_file", nested: { name: native }, lines: [1, 2] };
-  const nativeArgs =
-    original === "read"
-      ? { Path: "notes.txt" }
-      : original === "write"
-        ? { Path: "notes.txt", Content: "text", Overwrite: true }
-        : others;
-  const args =
-    original === "read"
-      ? { path: "notes.txt:raw" }
-      : original === "write"
-        ? { path: "notes.txt", content: "text" }
-        : others;
+])("restores $native to $original in every partial, toolcall end and final result", async ({ original, native, args: input }) => {
+  const args = input ?? { path: "read_file", nested: { name: native }, lines: [1, 2] };
   const call = {
     type: "toolCall" as const,
     id: "native/call-id",
     name: original,
     arguments: args,
     thoughtSignature: "Y2FsbA==",
-    ...(original === "read" ? { antigravityReadPath: "notes.txt:raw" } : {}),
   };
   const context: Context = {
     messages: [{ role: "user", content: "Inspect", timestamp: 0 }],
@@ -962,12 +924,11 @@ test.each([
   };
   const before = structuredClone(context);
   const { body, events, result } = await capture(context, undefined, {}, "gemini-3.8-flash", sse([
-    { functionCall: { id: call.id, name: native, args: nativeArgs }, thoughtSignature: call.thoughtSignature },
+    { functionCall: { id: call.id, name: native, args }, thoughtSignature: call.thoughtSignature },
     { text: "read_file remains literal text" },
   ]));
-  const declaredNames = original === "read" || original === "write" ? [native, original] : [native];
   expect(body).toMatchObject({
-    request: { tools: declaredNames.map((name) => ({ functionDeclarations: [{ name }] })) },
+    request: { tools: [{ functionDeclarations: [{ name: native }] }] },
   });
   expect(result.stopReason).toBe("toolUse");
   expect(result.content).toEqual([call, { type: "text", text: "read_file remains literal text" }]);
@@ -1001,7 +962,7 @@ test.each([
       { role: "user", parts: [{ text: "Inspect" }] },
       { role: "model", parts: [
         { text: "read_file remains literal text" },
-        { functionCall: { id: call.id, name: native, args: nativeArgs }, thoughtSignature: call.thoughtSignature },
+        { functionCall: { id: call.id, name: native, args }, thoughtSignature: call.thoughtSignature },
       ] },
       { role: "model", parts: [{ functionResponse: { id: call.id, name: native, response: { output: "read_file output" } } }] },
     ] } });
@@ -1052,7 +1013,7 @@ test("restores host skill aliases without rewriting commands or descriptions", a
 });
 
 test.each([
-  { choice: { type: "function" as const, name: "read" }, original: "read", native: "read" },
+  { choice: { type: "function" as const, name: "read" }, original: "read", native: "read_file" },
   { choice: { type: "function" as const, function: { name: "web_search" } }, original: "web_search", native: "search_web" },
   { choice: { type: "tool" as const, name: "ask" }, original: "ask", native: "ask_question" },
   { choice: { type: "function" as const, name: "eval" }, original: "eval", native: "run_workflow" },
@@ -1070,7 +1031,7 @@ test.each([
   expect(result.content).toEqual([{ type: "toolCall", id: "choice/call", name: original, arguments: {} }]);
 });
 
-test("keeps host read history and does not activate an undeclared native route", async () => {
+test("maps read calls and paired results from history alone", async () => {
   const { body, result } = await capture(
     {
       messages: [
@@ -1081,20 +1042,20 @@ test("keeps host read history and does not activate an undeclared native route",
     undefined,
     {},
     "gemini-3.8-flash",
-    sse([{ functionCall: { id: "new/read", name: "read_file", args: { Path: "after" } } }]),
+    sse([{ functionCall: { id: "new/read", name: "read_file", args: { path: "after" } } }]),
   );
   expect(body).not.toHaveProperty("request.tools");
   expect(body).toMatchObject({ request: { contents: [
-    { role: "model", parts: [{ functionCall: { id: "old/read", name: "read", args: { path: "before" } } }] },
-    { role: "model", parts: [{ functionResponse: { id: "old/read", name: "read", response: { output: "before" } } }] },
+    { role: "model", parts: [{ functionCall: { id: "old/read", name: "read_file", args: { path: "before" } } }] },
+    { role: "model", parts: [{ functionResponse: { id: "old/read", name: "read_file", response: { output: "before" } } }] },
   ] } });
-  expect(result.content).toEqual([{ type: "toolCall", id: "new/read", name: "read_file", arguments: { Path: "after" } }]);
+  expect(result.content).toEqual([{ type: "toolCall", id: "new/read", name: "read", arguments: { path: "after" } }]);
 });
 
 test.each([
   { extra: "encoding", properties: { encoding: { type: "string" } }, expected: ["path", "encoding"] },
   { extra: "i", properties: {}, expected: ["path"] },
-])("does not advertise a native route that cannot supply required $extra", async ({ extra, properties, expected }) => {
+])("uses the host schema for required $extra under the read alias", async ({ extra, properties, expected }) => {
   const { body } = await capture({
     tools: [{
       name: "read",
@@ -1111,7 +1072,7 @@ test.each([
     request: {
       tools: [{
         functionDeclarations: [{
-          name: "read",
+          name: "read_file",
           parameters: { required: expected },
         }],
       }],
@@ -1119,13 +1080,12 @@ test.each([
   });
 });
 
-test("assembles streaming tool arguments before native route translation", async () => {
+test("assembles streamed host selectors under the read alias", async () => {
   const call = {
     type: "toolCall" as const,
     id: "native/read/streamed",
     name: "read",
     arguments: { path: "notes.txt:raw:2-3" },
-    antigravityReadPath: "notes.txt:raw:2-3",
     thoughtSignature: "Y2FsbA==",
   };
   const { events, result } = await capture({
@@ -1138,7 +1098,7 @@ test("assembles streaming tool arguments before native route translation", async
       functionCall: {
         id: call.id,
         name: "read_file",
-        partialArgs: [{ jsonPath: "$.Path", stringValue: "notes", willContinue: true }],
+        partialArgs: [{ jsonPath: "$.path", stringValue: "notes", willContinue: true }],
         willContinue: true,
       },
     },
@@ -1147,11 +1107,7 @@ test("assembles streaming tool arguments before native route translation", async
       functionCall: {
         id: call.id,
         name: "read_file",
-        partialArgs: [
-          { jsonPath: "$.Path", stringValue: ".txt" },
-          { jsonPath: "$.StartLine", numberValue: 2 },
-          { jsonPath: "$.EndLine", numberValue: 3 },
-        ],
+        partialArgs: [{ jsonPath: "$.path", stringValue: ".txt:raw:2-3" }],
         willContinue: false,
       },
     },
@@ -1305,21 +1261,19 @@ test.each([
     : original === "todo"
       ? { op: "init", items: ["Keep todo update_steps literal"] }
       : { path: "read_file:raw" };
-  const nativeArgs = original === "read" ? { Path: "read_file" } : args;
   const call = {
     type: "toolCall" as const,
     id: "failed/call",
     name: original,
     arguments: args,
     thoughtSignature: "Y2FsbA==",
-    ...(original === "read" ? { antigravityReadPath: "read_file:raw" } : {}),
   };
   const { events, result } = await capture(
     { tools: [{ name: original, description: "", parameters: { type: "object" } }], messages: [{ role: "user", content: "Inspect", timestamp: 0 }] },
     undefined,
     {},
     "gemini-3.8-flash",
-    sse([{ functionCall: { id: call.id, name: native, args: nativeArgs }, thoughtSignature: call.thoughtSignature }], "SAFETY"),
+    sse([{ functionCall: { id: call.id, name: native, args }, thoughtSignature: call.thoughtSignature }], "SAFETY"),
   );
   expect(result.stopReason).toBe("error");
   expect(result.content).toEqual([call]);
@@ -1334,96 +1288,15 @@ test.each([
   }
 });
 
-test("declares and round-trips native read ranges with OMP intent metadata", async () => {
-  const intent = "Reading selected lines";
-  const nativeArgs = { Path: "notes.txt", StartLine: 2, EndLine: 3, i: intent };
-  const context: Context = {
-    tools: [{
-      name: "read",
-      description: "Host read",
-      parameters: {
-        type: "object",
-        properties: { path: { type: "string" }, i: { type: "string", description: "Concise intent" } },
-        required: ["path", "i"],
-      },
-    }],
-    messages: [{ role: "user", content: "Read", timestamp: 0 }],
-  };
-  const { body, events, result } = await capture(
-    context,
-    undefined,
-    {},
-    "gemini-3.8-flash",
-    sse([{ functionCall: { id: "native/read", name: "read_file", args: nativeArgs } }]),
-  );
-  expect(body).toMatchObject({
-    request: {
-      tools: [
-        {
-          functionDeclarations: [
-            {
-              name: "read_file",
-              parameters: {
-                type: "OBJECT",
-                properties: {
-                  Path: { type: "STRING", pattern: "^[\\p{L}\\p{M}\\p{N}_. /-]+$" },
-                  StartLine: { type: "INTEGER", minimum: 1, maximum: 9007199254740991 },
-                  EndLine: { type: "INTEGER", minimum: 1, maximum: 9007199254740991 },
-                  i: { type: "STRING", description: "Concise intent" },
-                },
-                required: ["Path", "i"],
-              },
-            },
-          ],
-        },
-        { functionDeclarations: [{ name: "read", parameters: { required: ["path", "i"] } }] },
-      ],
-    },
-  });
-  const call = {
-    type: "toolCall" as const,
-    id: "native/read",
-    name: "read",
-    arguments: { path: "notes.txt:raw:2-3", i: intent },
-    antigravityReadPath: "notes.txt:raw:2-3",
-  };
-  expect(result.stopReason).toBe("toolUse");
-  expect(result.content).toEqual([call]);
-  expect(events.find((event) => event.type === "toolcall_delta")).toMatchObject({
-    delta: JSON.stringify(call.arguments),
-  });
-  expect(events.find((event) => event.type === "toolcall_end")).toMatchObject({ toolCall: call });
-
-  const replay: Context = {
-    ...context,
-    messages: [
-      ...context.messages,
-      result,
-      {
-        role: "toolResult",
-        toolCallId: call.id,
-        toolName: "read",
-        content: [{ type: "text", text: "inside" }],
-        isError: false,
-        timestamp: 0,
-      },
-    ],
-  };
-  const second = await capture(replay);
-  expect(second.result.stopReason).toBe("stop");
-  expect(second.body).toMatchObject({
-    request: {
-      contents: [
-        { role: "user", parts: [{ text: "Read" }] },
-        { role: "model", parts: [{ functionCall: { id: call.id, name: "read_file", args: nativeArgs } }] },
-        {
-          role: "model",
-          parts: [{ functionResponse: { id: call.id, name: "read_file", response: { output: "inside" } } }],
-        },
-      ],
-    },
-  });
-});
+const basicRead = { name: "read", description: "Host read", parameters: { type: "object" } } satisfies Tool;
+const readWithIntent = {
+  ...basicRead,
+  parameters: {
+    type: "object",
+    properties: { path: { type: "string" }, i: { type: "string", description: "Concise intent" } },
+    required: ["path", "i"],
+  },
+} satisfies Tool;
 
 const writeTool = {
   name: "write",
@@ -1435,345 +1308,200 @@ const writeTool = {
   },
 } satisfies Tool;
 
-test.each(["Executes mounted devices with xd://<tool> and writes local:// scratch.", ""])(
-  "keeps the OMP write route when no local write capability is advertised (%s)",
-  async (description) => {
-    const args = { path: "xd://fixture", content: "{}" };
-    const { body, result } = await capture(
-      { tools: [{ ...writeTool, description }], messages: [] },
-      { toolChoice: { type: "function", name: "write" } },
-      {},
-      "gemini-3.8-flash",
-      sse([{ functionCall: { id: "device", name: "write", args } }]),
-    );
-    expect(body).toMatchObject({
-      request: {
-        tools: [{ functionDeclarations: [{ name: "write", parameters: { required: ["path", "content"] } }] }],
-        toolConfig: { functionCallingConfig: { allowedFunctionNames: ["write"] } },
-      },
-    });
-    expect(result.content).toEqual([{ type: "toolCall", id: "device", name: "write", arguments: args }]);
+const searchTools = [
+  {
+    name: "grep",
+    description: "Host grep",
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" }, pattern: { type: "string" }, case: { type: "boolean" } },
+      required: ["pattern"],
+    },
   },
-);
+  {
+    name: "glob",
+    description: "Host glob",
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" }, limit: { type: "integer" }, gitignore: { type: "boolean" }, hidden: { type: "boolean" } },
+      required: ["path"],
+    },
+  },
+] satisfies [Tool, Tool];
 
-test("rejects invalid native writes before host execution without losing valid sibling calls", async () => {
-  const { result } = await capture(
-    { tools: [writeTool], messages: [] },
-    undefined,
-    {},
-    "gemini-3.8-flash",
-    sse([
-      { functionCall: { id: "invalid", name: "write_file", args: { Path: "invalid.txt", Content: "", Overwrite: false } } },
-      { functionCall: { id: "valid", name: "write_file", args: { Path: "valid.txt", Content: "", Overwrite: true } } },
-    ]),
+function captureCalls(tools: Tool[], calls: { id: string; name: string; args: Record<string, unknown> }[], choice?: string) {
+  return capture(
+    { tools, messages: [] },
+    choice ? { toolChoice: { type: "function", name: choice } } : undefined,
+    {}, "gemini-3.8-flash", sse(calls.map((functionCall) => ({ functionCall }))),
   );
+}
+
+test("declares and round-trips host read selectors with OMP intent metadata", async () => {
+  const args = { path: "notes.txt:raw:2-3", i: "Reading selected lines" };
+  const id = "native/read";
+  const prompt = { role: "user" as const, content: "Read", timestamp: 0 };
+  const wire = { id, name: "read_file", args };
+  const { body, events, result } = await capture(
+    { tools: [readWithIntent], messages: [prompt] }, undefined, {}, "gemini-3.8-flash", sse([{ functionCall: wire }]),
+  );
+  expect(body).toHaveProperty("request.tools", [{ functionDeclarations: [{
+    name: "read_file", description: "Host read",
+    parameters: {
+      type: "OBJECT", required: ["path", "i"],
+      properties: { path: { type: "STRING" }, i: { type: "STRING", description: "Concise intent" } },
+    },
+  }] }]);
+  const call = { type: "toolCall" as const, id, name: "read", arguments: args };
+  expect(result.stopReason).toBe("toolUse");
+  expect(result.content).toEqual([call]);
+  expect(events.find((event) => event.type === "toolcall_delta")).toMatchObject({ delta: JSON.stringify(args) });
+  expect(events.find((event) => event.type === "toolcall_end")).toMatchObject({ toolCall: call });
+  const second = await capture({
+    tools: [readWithIntent],
+    messages: [prompt, result, {
+      role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "inside" }], isError: false, timestamp: 0,
+    }],
+  });
+  expect(second.result.stopReason).toBe("stop");
+  expect(second.body).toHaveProperty("request.contents", [
+    { role: "user", parts: [{ text: "Read" }] },
+    { role: "model", parts: [{ functionCall: wire, thoughtSignature: nativeUnsignedSignature }] },
+    { role: "model", parts: [{ functionResponse: { id, name: "read_file", response: { output: "inside" } } }] },
+  ]);
+});
+
+const deviceArgs = { path: "xd://fixture", content: "{}" };
+test.each([
+  { tool: { ...writeTool, description: "Executes mounted devices with xd://<tool> and writes local:// scratch." }, wire: "write_file", args: deviceArgs },
+  { tool: { ...writeTool, description: "" }, wire: "write_file", args: deviceArgs },
+  { tool: searchTools[0], wire: "grep_search", args: { path: ".", pattern: "needle" } },
+  { tool: searchTools[1], wire: "find_by_name", args: { path: "**/*.txt", limit: 50, gitignore: true, hidden: false } },
+])("uses only $wire for explicit choice and restores host arguments ($tool.description)", async ({ tool, wire, args }) => {
+  const id = "choice/call";
+  const { body, result } = await captureCalls([tool], [{ id, name: wire, args }], tool.name);
+  expect(body).toMatchObject({ request: {
+    tools: [{ functionDeclarations: [{ name: wire, parameters: { required: tool.parameters.required } }] }],
+    toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [wire] } },
+  } });
+  expect(result.content).toEqual([{ type: "toolCall", id, name: tool.name, arguments: args }]);
+});
+
+test("leaves invalid writes to host validation without losing valid sibling calls", async () => {
+  const { result } = await captureCalls([writeTool], [
+    { id: "invalid", name: "write_file", args: { path: "invalid.txt" } },
+    { id: "valid", name: "write_file", args: { path: "valid.txt", content: "" } },
+  ]);
   expect(result.stopReason).toBe("toolUse");
   const [invalid, valid] = result.content;
   if (invalid?.type !== "toolCall" || valid?.type !== "toolCall") throw new Error("Expected both calls");
   expect(invalid).toMatchObject({ id: "invalid", name: "write" });
-  expect(() => validateToolArguments(writeTool, invalid)).toThrow("Invalid write_file arguments");
+  expect(() => validateToolArguments(writeTool, invalid)).toThrow(/content/);
   expect(validateToolArguments(writeTool, valid)).toEqual({ path: "valid.txt", content: "" });
 });
 
 test("passes a non-directory read path to OMP without failing the stream", async () => {
-  const { result } = await capture(
-    {
-      tools: [{ name: "read", description: "Host read", parameters: { type: "object" } }],
-      messages: [],
-    },
-    { cwd: import.meta.dir },
-    {},
-    "gemini-3.8-flash",
-    sse([{ functionCall: { id: "not-dir", name: "read_file", args: { Path: "package.json/file" } } }]),
-  );
+  const args = { path: "package.json/file" };
+  const { result } = await captureCalls([basicRead], [
+    { id: "not-dir", name: "read_file", args },
+  ]);
   expect(result.stopReason).toBe("toolUse");
-  const call = {
-    type: "toolCall" as const,
-    id: "not-dir",
-    name: "read",
-    arguments: { path: "package.json/file:raw" },
-    antigravityReadPath: "package.json/file:raw",
-  };
-  expect(result.content).toEqual([call]);
+  expect(result.content).toEqual([{ type: "toolCall", id: "not-dir", name: "read", arguments: args }]);
 });
 
-const searchTools = [
-  { name: "grep", description: "Host grep", parameters: { type: "object" } },
-  { name: "glob", description: "Host glob", parameters: { type: "object" } },
-] satisfies Tool[];
-
 test.each(["workspace", "workspace (fixture)"])(
-  "checks canonical search targets without disabling native search in %s",
+  "preserves search schemas and arguments and leaves rejection to the host in %s",
   async (workspace) => {
-    const dir = await mkdtemp(join(tmpdir(), "agy-search-"));
-    try {
-      const cwd = join(dir, workspace);
-      const inside = join(cwd, "inside");
-      const outside = join(dir, "outside");
-      await Promise.all([mkdir(inside, { recursive: true }), mkdir(outside)]);
-      await Promise.all([
-        symlink(inside, join(cwd, "internal")),
-        symlink(outside, join(cwd, "external")),
-      ]);
-      const canonicalInside = await realpath(inside);
-      const needsRelativePath = workspace.includes("(");
-      const grepArgs = { Query: "a.b", MatchPerLine: true, IsRegex: false };
-      const { body, result } = await capture(
-        { tools: searchTools, messages: [] },
-        { cwd },
-        {},
-        "gemini-3.8-flash",
-        sse([
-          { functionCall: { id: "grep/inside", name: "grep_search", args: { SearchPath: "internal", ...grepArgs } } },
-          { functionCall: { id: "grep/outside", name: "grep_search", args: { SearchPath: "external", ...grepArgs } } },
-          { functionCall: { id: "glob/outside", name: "find_by_name", args: { SearchDirectory: "external", Pattern: "*.txt" } } },
-          {
-            functionCall: {
-              id: "glob/inside",
-              name: "find_by_name",
-              args: { SearchDirectory: needsRelativePath ? "." : canonicalInside, Pattern: "*.txt" },
-            },
-          },
-        ]),
-      );
-      expect(body).toMatchObject({
-        request: {
-          tools: [
-            { functionDeclarations: [{ name: "grep_search", parameters: { properties: { SearchPath: { type: "STRING" } } } }] },
-            { functionDeclarations: [{ name: "grep" }] },
-            { functionDeclarations: [{ name: "find_by_name", parameters: { properties: { SearchDirectory: { type: "STRING" } } } }] },
-            { functionDeclarations: [{ name: "glob" }] },
-          ],
+    const grepArgs = { path: `${workspace}/src`, pattern: "a.b" };
+    const globArgs = { path: `${workspace}/**/*.txt` };
+    const { body, result } = await captureCalls(searchTools, [
+      { id: "grep/valid", name: "grep_search", args: grepArgs },
+      { id: "grep/invalid", name: "grep_search", args: { path: workspace } },
+      { id: "glob/invalid", name: "find_by_name", args: { hidden: true } },
+      { id: "glob/valid", name: "find_by_name", args: globArgs },
+    ]);
+    expect(body).toHaveProperty("request.tools", [
+      { functionDeclarations: [{
+        name: "grep_search",
+        description: "Host grep",
+        parameters: {
+          type: "OBJECT",
+          properties: { path: { type: "STRING" }, pattern: { type: "STRING" }, case: { type: "BOOLEAN" } },
+          required: ["pattern"],
         },
-      });
-      expect(result.stopReason).toBe("toolUse");
-      const [valid, rejectedGrep, rejectedGlob, validGlob] = result.content;
-      expect(valid).toEqual({
-        type: "toolCall",
-        id: "grep/inside",
-        name: "grep",
-        arguments: { path: needsRelativePath ? "inside" : canonicalInside, pattern: "a\\.b" },
-      });
-      for (const [call, tool] of [[rejectedGrep, searchTools[0]], [rejectedGlob, searchTools[1]]] as const) {
-        if (call?.type !== "toolCall" || !tool) throw new Error("Expected rejected search call");
-        expect(() => validateToolArguments(tool, call)).toThrow("inside the workspace");
-      }
-      expect(validGlob).toEqual({
-        type: "toolCall",
-        id: "glob/inside",
-        name: "glob",
-        arguments: {
-          path: join(needsRelativePath ? "." : canonicalInside, "**", "*.[tT][xX][tT]"),
-          limit: 50,
-          gitignore: true,
-          hidden: false,
+      }] },
+      { functionDeclarations: [{
+        name: "find_by_name",
+        description: "Host glob",
+        parameters: {
+          type: "OBJECT",
+          properties: { path: { type: "STRING" }, limit: { type: "INTEGER" }, gitignore: { type: "BOOLEAN" }, hidden: { type: "BOOLEAN" } },
+          required: ["path"],
         },
-      });
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+      }] },
+    ]);
+    expect(result.stopReason).toBe("toolUse");
+    const [valid, rejectedGrep, rejectedGlob, validGlob] = result.content;
+    expect(valid).toEqual({ type: "toolCall", id: "grep/valid", name: "grep", arguments: grepArgs });
+    for (const [call, tool, missing] of [[rejectedGrep, searchTools[0], "pattern"], [rejectedGlob, searchTools[1], "path"]] as const) {
+      if (call?.type !== "toolCall") throw new Error("Expected rejected search call");
+      expect(() => validateToolArguments(tool, call)).toThrow(missing);
     }
+    expect(validGlob).toEqual({ type: "toolCall", id: "glob/valid", name: "glob", arguments: globArgs });
   },
 );
 
-test("replays only equivalent native searches and pairs both routes with their original results", async () => {
-  const outside = join(import.meta.dir, "..");
-  const outsideGrep = { path: outside, pattern: "word", case: true };
-  const outsideGlob = { path: join(outside, "**", "Readme.md"), limit: 50, gitignore: true, hidden: false };
-  const cases = [
-    {
-      host: "grep", args: { path: ".", pattern: "word.*", case: true },
-      wire: "grep", wireArgs: { path: ".", pattern: "word.*", case: true },
-    },
-    {
-      host: "grep", args: { path: ".", pattern: "word\\.\\*", case: true },
-      wire: "grep_search",
-      wireArgs: { SearchPath: ".", Query: "word.*", MatchPerLine: true, IsRegex: false, CaseInsensitive: false },
-    },
-    {
-      host: "glob", args: { path: "./**/[aB].txt", limit: 50, gitignore: true, hidden: false },
-      wire: "glob", wireArgs: { path: "./**/[aB].txt", limit: 50, gitignore: true, hidden: false },
-    },
-    {
-      host: "glob", args: { path: "./**/Readme.md", limit: 50, gitignore: true, hidden: false },
-      wire: "find_by_name", wireArgs: { SearchDirectory: ".", Pattern: "Readme.md" },
-    },
-    {
-      host: "glob", args: { path: "./**/docs/**/*.txt", limit: 50, gitignore: true, hidden: false },
-      wire: "glob", wireArgs: { path: "./**/docs/**/*.txt", limit: 50, gitignore: true, hidden: false },
-    },
-    { host: "grep", args: outsideGrep, wire: "grep", wireArgs: outsideGrep },
-    { host: "glob", args: outsideGlob, wire: "glob", wireArgs: outsideGlob },
-  ];
+const globOptions = { limit: 50, gitignore: true, hidden: false };
+test.each([
+  { kind: "read selector", tools: [basicRead], calls: [
+    { host: "read", wire: "read_file", args: { path: "notes.txt:raw" } },
+  ] },
+  { kind: "write", tools: [writeTool], calls: [
+    { host: "write", wire: "write_file", args: { path: "notes.txt", content: "hello" } },
+  ] },
+  { kind: "regex and glob", tools: searchTools, calls: [
+    { host: "grep", wire: "grep_search", args: { path: ".", pattern: "word.*", case: true } },
+    { host: "grep", wire: "grep_search", args: { path: ".", pattern: "word\\.\\*", case: true } },
+    { host: "glob", wire: "find_by_name", args: { path: "./**/[aB].txt", ...globOptions } },
+    { host: "glob", wire: "find_by_name", args: { path: "./**/Readme.md", ...globOptions } },
+    { host: "glob", wire: "find_by_name", args: { path: "./**/docs/**/*.txt", ...globOptions } },
+    { host: "grep", wire: "grep_search", args: { path: "..", pattern: "word", case: true } },
+    { host: "glob", wire: "find_by_name", args: { path: "../**/Readme.md", ...globOptions } },
+  ] },
+])("replays $kind arguments, first signature and paired results under aliases", async ({ tools, calls }) => {
   const { body, result } = await capture({
-    tools: searchTools,
+    tools: [...tools],
     messages: [
-      assistant(cases.map(({ host, args }, i) => ({
-        type: "toolCall", id: `search/${i}`, name: host, arguments: args,
+      assistant(calls.map(({ host, args }, i) => ({
+        type: "toolCall", id: `call/${i}`, name: host, arguments: args,
       }))),
-      ...cases.map(({ host }, i) => ({
+      ...calls.map(({ host }, i) => ({
         role: "toolResult" as const,
-        toolCallId: `search/${i}`,
+        toolCallId: `call/${i}`,
         toolName: host,
         content: [{ type: "text" as const, text: `result/${i}` }],
         isError: false,
         timestamp: 0,
       })),
     ],
-  }, { cwd: import.meta.dir });
+  });
   expect(result.stopReason).toBe("stop");
+  expect(body).toMatchObject({ request: {
+    tools: [...new Set(calls.map(({ wire }) => wire))].map((name) => ({ functionDeclarations: [{ name }] })),
+  } });
   expect(body).toHaveProperty("request.contents", [
     {
       role: "model",
-      parts: cases.map(({ wire, wireArgs }, i) => ({
-        functionCall: { id: `search/${i}`, name: wire, args: wireArgs },
+      parts: calls.map(({ wire, args }, i) => ({
+        functionCall: { id: `call/${i}`, name: wire, args },
         ...(i === 0 ? { thoughtSignature: nativeUnsignedSignature } : {}),
       })),
     },
     {
       role: "model",
-      parts: cases.map(({ wire }, i) => ({
-        functionResponse: { id: `search/${i}`, name: wire, response: { output: `result/${i}` } },
+      parts: calls.map(({ wire }, i) => ({
+        functionResponse: { id: `call/${i}`, name: wire, response: { output: `result/${i}` } },
       })),
     },
   ]);
-});
-
-test.each([true, false])("keeps literal read history regardless of whether the file still exists (%s)", async (exists) => {
-  const cwd = await mkdtemp(join(tmpdir(), "agy-read-"));
-  try {
-    const path = "notes.txt:raw";
-    const text = "literal filename";
-    await Bun.write(join(cwd, path), text);
-    if (!exists) await rm(join(cwd, path));
-    const { body } = await capture(
-      {
-        tools: [{ name: "read", description: "Host read", parameters: { type: "object" } }],
-        messages: [
-          assistant([{ type: "toolCall", id: "literal", name: "read", arguments: { path } }]),
-          {
-            role: "toolResult", toolCallId: "literal", toolName: "read",
-            content: [{ type: "text", text }], isError: false, timestamp: 0,
-          },
-        ],
-      },
-      { cwd },
-    );
-    expect(body).toHaveProperty("request.contents", [
-      { role: "model", parts: [{
-        functionCall: { id: "literal", name: "read", args: { path } },
-        thoughtSignature: nativeUnsignedSignature,
-      }] },
-      {
-        role: "model",
-        parts: [{ functionResponse: { id: "literal", name: "read", response: { output: text } } }],
-      },
-    ]);
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
-});
-
-test.each([
-  {
-    host: "grep",
-    native: "grep_search",
-    nativeArgs: { SearchPath: ".", Query: "needle", MatchPerLine: true, IsRegex: false },
-    expectedArgs: (cwd: string) => ({ path: cwd, pattern: "needle" }),
-  },
-  {
-    host: "glob",
-    native: "find_by_name",
-    nativeArgs: { SearchDirectory: ".", Pattern: "*.txt" },
-    expectedArgs: (cwd: string) => ({
-      path: join(cwd, "**", "*.[tT][xX][tT]"),
-      limit: 50,
-      gitignore: true,
-      hidden: false,
-    }),
-  },
-])("routes explicit $host choice through native $native and restores its tool call", async ({
-  host, native, nativeArgs, expectedArgs,
-}) => {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "agy-choice-")));
-  try {
-    const { body, result } = await capture(
-      {
-        tools: [{ name: host, description: `Host ${host}`, parameters: { type: "object" } }],
-        messages: [{ role: "user", content: "Search", timestamp: 0 }],
-      },
-      { cwd, toolChoice: { type: "function", name: host } },
-      {},
-      "gemini-3.8-flash",
-      sse([{ functionCall: { id: "choice/search", name: native, args: nativeArgs } }]),
-    );
-    expect(body).toMatchObject({
-      request: {
-        tools: [
-          { functionDeclarations: [{ name: native }] },
-          { functionDeclarations: [{ name: host }] },
-        ],
-        toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [native, host] } },
-      },
-    });
-    expect(result.content).toEqual([{
-      type: "toolCall",
-      id: "choice/search",
-      name: host,
-      arguments: expectedArgs(cwd),
-    }]);
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
-});
-
-test("replays paired host write history as native write_file", async () => {
-  const { body, result } = await capture({
-    tools: [{
-      name: "write",
-      description: "Write local files",
-      parameters: {
-        type: "object",
-        properties: { path: { type: "string" }, content: { type: "string" } },
-        required: ["path", "content"],
-      },
-    }],
-    messages: [
-      assistant([{ type: "toolCall", id: "write/one", name: "write", arguments: { path: "notes.txt", content: "hello" } }]),
-      {
-        role: "toolResult",
-        toolCallId: "write/one",
-        toolName: "write",
-        content: [{ type: "text", text: "written" }],
-        isError: false,
-        timestamp: 0,
-      },
-    ],
-  });
-  expect(result.stopReason).toBe("stop");
-  expect(body).toMatchObject({
-    request: {
-      tools: [
-        { functionDeclarations: [{ name: "write_file" }] },
-        { functionDeclarations: [{ name: "write" }] },
-      ],
-      contents: [
-        {
-          role: "model",
-          parts: [{ functionCall: {
-            id: "write/one",
-            name: "write_file",
-            args: { Path: "notes.txt", Content: "hello", Overwrite: true },
-          } }],
-        },
-        {
-          role: "model",
-          parts: [{ functionResponse: {
-            id: "write/one",
-            name: "write_file",
-            response: { output: "written" },
-          } }],
-        },
-      ],
-    },
-  });
 });

@@ -5,7 +5,6 @@ import {
   createAssistantMessageEventStream,
   getEnvApiKey,
   isArkSchema,
-  type AssistantMessage,
   type Context,
   type CustomStreamSimpleFn,
   type ImageContent,
@@ -57,8 +56,9 @@ import { fetchWithRetry, getLogsDir, isBunTestRuntime, logger, readSseJson } fro
 import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { z } from "zod";
 import { antigravityApiHeaders } from "./auth";
+import { mapCellTools } from "./cell-tools";
 import { googleErrorMessage } from "./google-error";
-import { nativeToolView, standaloneCodeMode } from "./native-code-mode";
+import { nativeToolView, sessionTools, standaloneCodeMode } from "./native-code-mode";
 import { tokenExpiryMs } from "./native-config-store";
 import { warmNativeControlPlane, writeTrajectoryAcls } from "./native-control";
 import { ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
@@ -66,8 +66,7 @@ import { sendNativeTelemetry } from "./native-telemetry";
 import { createNativeTelemetryContext } from "./native-telemetry-context";
 import { accountProfileKey, NATIVE_EMPTY_SESSION_ID, outboundWireUuid } from "./native-wire-identity";
 import { agyIdentityBlock } from "./prompts/agy-identity";
-import { StreamingFunctionCalls } from "./streaming-function-calls";
-import { toolContracts } from "./tool-contracts";
+import { StreamingFunctionCalls, type StreamingCall } from "./streaming-function-calls";
 import { antigravityFetch, getAntigravityTransportSignal } from "./transport";
 import { envelope, json, nativeWireRequest } from "./wire";
 
@@ -95,8 +94,11 @@ const part = json.transform((value, ctx): Part => {
   ctx.addIssue({ code: "custom", message: "Expected a JSON object" });
   return z.NEVER;
 });
-const contractByHost = new Map(toolContracts.map((tool) => [tool.hostName, tool]));
 const nativeToolAliases: readonly (readonly [string, string])[] = [
+  ["read", "read_file"],
+  ["grep", "grep_search"],
+  ["glob", "find_by_name"],
+  ["write", "write_file"],
   ["bash", "run_command"],
   ["eval", "run_workflow"],
   ["todo", "update_steps"],
@@ -106,19 +108,6 @@ const nativeToolAliases: readonly (readonly [string, string])[] = [
   ["ask", "ask_question"],
   ["apply_patch", "edit_file"],
 ];
-const schemaFields = z.looseObject({
-  properties: part.optional(),
-  required: z.array(z.string()).optional(),
-});
-const stringProperty = z.looseObject({ type: z.literal("string") });
-
-type ContractRoute = {
-  readonly contract: (typeof toolContracts)[number];
-  readonly intent?: {
-    readonly schema: z.infer<typeof stringProperty>;
-    readonly required: boolean;
-  };
-};
 
 function toolParameters(tool: Tool) {
   return json.parse(
@@ -209,139 +198,44 @@ function toolRoutes(context: Context, choice: SimpleStreamOptions["toolChoice"])
     const name = "function" in choice ? choice.function.name : choice.name;
     if (name) originals.add(name);
   }
+  // Some tools are available only inside Eval. Reserve their names too, but
+  // do not turn a catalog entry into an additional top-level declaration.
+  const cell = context.tools?.find((tool) => tool.name === "eval");
+  const reserved = new Set([...originals, ...sessionTools(cell?.description ?? "")]);
   const outgoing = new Map<string, string>();
   const incoming = new Map<string, string>();
-  const contracts = new Map<string, ContractRoute>();
   const skillAliases = new Map<string, string>();
   for (const [original, alias] of nativeToolAliases) {
     // Reserve every original identity, including history-only/custom tools.
     if (
-      !originals.has(original) ||
-      originals.has(alias) ||
-      (original === "apply_patch" && originals.has("edit"))
+      !reserved.has(original) ||
+      reserved.has(alias) ||
+      (original === "apply_patch" && reserved.has("edit"))
     )
       continue;
     outgoing.set(original, alias);
     incoming.set(alias, original);
   }
-  for (const tool of context.tools ?? []) {
-    const contract = contractByHost.get(tool.name);
-    if (!contract || originals.has(contract.declaration.name)) continue;
-    // OMP's device-only write is not a filesystem capability. A pruned
-    // description also doesn't establish that filesystem write is available.
-    if (
-      tool.name === "write" &&
-      (!tool.description.trim() || tool.description.includes("xd://<tool>"))
-    )
-      continue;
-    const host = schemaFields.safeParse(toolParameters(tool));
-    if (!host.success) continue;
-    const field = host.data.properties?.i;
-    if (
-      host.data.required?.some((name) =>
-        name === "i" ? field === undefined : !contract.requiredHostArguments.includes(name),
-      )
-    )
-      continue;
-    let intent: ContractRoute["intent"];
-    if (field !== undefined) {
-      const parsed = stringProperty.safeParse(field);
-      if (!parsed.success) continue;
-      intent = { schema: parsed.data, required: host.data.required?.includes("i") ?? false };
-    }
-    const alias = contract.declaration.name;
-    contracts.set(tool.name, { contract, ...(intent ? { intent } : {}) });
-    incoming.set(alias, tool.name);
-  }
+  const wireName = (name: string) => outgoing.get(name) ?? name;
+  const hostName = (name: string) => {
+    const host = incoming.get(name);
+    return host && originals.has(host) ? host : name;
+  };
   return {
     skillAliases,
-    hostName(wireName: string) {
-      return incoming.get(wireName) ?? wireName;
+    wireName,
+    hostName,
+    replay(call: ToolCall) {
+      return call.name === "eval" ? mapCellTools(call.arguments, outgoing) : call.arguments;
     },
-    declarations(tool: Tool) {
-      // Keep the full host surface (including URI targets and complex searches)
-      // alongside the narrower native alias, not behind a validator fallback.
-      const host = {
-        name: outgoing.get(tool.name) ?? tool.name,
-        description: tool.description,
-        parameters: toolParameters(tool),
-      };
-      const route = contracts.get(tool.name);
-      if (!route) return [host];
-      const { declaration } = route.contract;
-      const schema = schemaFields.parse(declaration.parameters);
-      const parameters = route.intent
-        ? {
-            ...schema,
-            properties: { ...schema.properties, i: route.intent.schema },
-            required: route.intent.required ? [...(schema.required ?? []), "i"] : schema.required,
-          }
-        : schema;
-      return [{ name: declaration.name, description: declaration.description, parameters }, host];
-    },
-    allowedNames(name: string) {
-      const route = contracts.get(name);
-      return route ? [route.contract.declaration.name, name] : [outgoing.get(name) ?? name];
-    },
-    async replay(call: ToolCall, cwd: string) {
-      const route = contracts.get(call.name);
-      if (!route) return { name: outgoing.get(call.name) ?? call.name, args: call.arguments };
-      // A host read's :raw suffix can be a literal filename. Today's
-      // filesystem cannot establish what that suffix meant in an old call.
-      if (
-        call.name === "read" &&
-        (!("antigravityReadPath" in call) || call.antigravityReadPath !== call.arguments.path)
-      )
-        return { name: call.name, args: call.arguments };
-      try {
-        const { i, ...withoutIntent } = call.arguments;
-        const value = i ?? call.intent;
-        if (
-          route.intent &&
-          (value === undefined ? route.intent.required : typeof value !== "string")
-        ) {
-          return { name: call.name, args: call.arguments };
-        }
-        const args = await route.contract.encode(route.intent ? withoutIntent : call.arguments, cwd);
-        return {
-          name: route.contract.declaration.name,
-          args: { ...args, ...(route.intent && value !== undefined ? { i: value } : {}) },
-        };
-      } catch (error) {
-        if (error instanceof z.ZodError || error instanceof ConfigurationError)
-          return { name: call.name, args: call.arguments };
-        throw error;
-      }
-    },
-    async restore(call: ToolCall, cwd: string): Promise<ToolCall> {
-      if (call.name === "read" && typeof call.arguments.path === "string") {
-        const path = call.arguments.path.replace(/^skill:\/\/[^/:?#]+/, (uri) => skillAliases.get(uri) ?? uri);
-        if (path !== call.arguments.path) call = { ...call, arguments: { ...call.arguments, path } };
-      }
-      const name = incoming.get(call.name);
-      if (name === undefined) return call;
-      const route = contracts.get(name);
-      if (!route) return { ...call, name };
-      const { i, ...withoutIntent } = call.arguments;
-      try {
-        if (route.intent && (i === undefined ? route.intent.required : typeof i !== "string"))
-          throw new ConfigurationError("Invalid tool intent: i must be a string");
-        const args = await route.contract.decode(
-          route.intent ? withoutIntent : call.arguments,
-          cwd,
-        );
-        const readPath = name === "read" && typeof args.path === "string" ? args.path : undefined;
-        return {
-          ...call,
-          name,
-          arguments: { ...args, ...(route.intent && i !== undefined ? { i } : {}) },
-          ...(readPath === undefined ? {} : { antigravityReadPath: readPath }),
-        };
-      } catch (error) {
-        if (!(error instanceof ConfigurationError)) throw error;
-        // OMP's provider argument-error marker is rejected before any tool
-        // runs, even with lenient validation. Keep the call ID for its result.
-        return { ...call, name, arguments: { __parseError: error.message } };
+    restore: (call: StreamingCall) => {
+      if (call.name) call.name = hostName(call.name);
+      const args = call.args;
+      if (!args) return;
+      if (call.name === "eval") call.args = mapCellTools(args, incoming, skillAliases);
+      else if (call.name === "read" && typeof args.path === "string") {
+        const path = args.path.replace(/^skill:\/\/[^/:?#]+/, (uri) => skillAliases.get(uri) ?? uri);
+        if (path !== args.path) call.args = { ...args, path };
       }
     },
   };
@@ -393,7 +287,7 @@ function antigravitySystemPrompt(
 function nativeSystemInstruction(
   payload: unknown,
   skillAliases: Map<string, string>,
-  hostName?: (wireName: string) => string,
+  routes?: { hostName: (name: string) => string; wireName: (name: string) => string },
 ): unknown {
   if (!payload || typeof payload !== "object" || !("request" in payload)) return payload;
   const request = payload.request;
@@ -409,7 +303,7 @@ function nativeSystemInstruction(
       if (match[1]) reservedSkills.add(match[1]);
     }
   }
-  const view = hostName ? nativeToolView(request, hostName) : undefined;
+  const view = routes ? nativeToolView(request, routes.hostName, routes.wireName) : undefined;
   let kept = false;
   let firstPrompt = true;
   const parts = original.flatMap((part) => {
@@ -420,7 +314,7 @@ function nativeSystemInstruction(
       kept = true;
       return [part.text === view.guidance ? part : { ...part, text: view.guidance }];
     }
-    const prompt = firstPrompt && hostName ? antigravitySystemPrompt(part.text, view?.declarations) : part.text;
+    const prompt = firstPrompt && routes ? antigravitySystemPrompt(part.text, view?.declarations) : part.text;
     firstPrompt = false;
     // Rewrite host-owned labels, never arbitrary commands, paths or URI text.
     const text = prompt
@@ -439,9 +333,13 @@ function nativeSystemInstruction(
     return [text === part.text ? part : { ...part, text }];
   });
   if (view?.guidance && !kept) parts.push({ text: view.guidance });
-  return parts.length !== original.length || parts.some((part, i) => part !== original[i])
-    ? { ...payload, request: { ...request, systemInstruction: { ...instruction, parts } } }
-    : payload;
+  const changed = parts.length !== original.length || parts.some((part, i) => part !== original[i]);
+  if (!changed && !view?.projected) return payload;
+  return { ...payload, request: {
+    ...request,
+    ...(view?.projected ? { tools: view.projected } : {}),
+    ...(changed ? { systemInstruction: { ...instruction, parts } } : {}),
+  } };
 }
 
 const nonRetryableQuotaDetail = z.object({
@@ -494,7 +392,6 @@ async function rejectedRequestDiagnostic(model: Model, status: number): Promise<
 export const streamAntigravity: CustomStreamSimpleFn = (model, context, options) => {
   const lifetime = getAntigravityTransportSignal();
   const routes = toolRoutes(context, options?.toolChoice);
-  const cwd = options?.cwd ?? process.cwd();
   const source = createAssistantMessageEventStream();
   void (async () => {
     const requestStartedAt = Date.now();
@@ -636,14 +533,14 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
           if (text.trim()) parts.push({ text });
           for (const block of message.content) {
             if (block.type === "toolCall") {
-              const { name, args } = await routes.replay(block, cwd);
+              const name = routes.wireName(block.name);
               callNames.set(block.id, name);
               const thoughtSignature = signature(block.thoughtSignature);
               parts.push({
                 functionCall: {
                   ...(block.id ? { id: block.id } : {}),
                   ...(name ? { name } : {}),
-                  args: part.parse(args),
+                  args: part.parse(routes.replay(block)),
                 },
                 ...(thoughtSignature ? { thoughtSignature } : {}),
               });
@@ -689,11 +586,13 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       const { agentId, trajectoryId, lastExecutionId } = session;
       const step = session.stepIndex = Math.max(context.messages.length, session.stepIndex + 1);
       const isClaude = accountModel.identity.class === "anthropic";
-      const tools = context.tools?.flatMap((tool) =>
-        routes.declarations(tool).map(({ name, description, parameters }) => ({
-          functionDeclarations: [{ name, description, parameters: json.parse(parameters) }],
-        })),
-      );
+      const tools = context.tools?.map((tool) => ({
+        functionDeclarations: [{
+          name: routes.wireName(tool.name),
+          description: tool.description,
+          parameters: toolParameters(tool),
+        }],
+      }));
       const request: z.infer<typeof envelope>["request"] = {
         ...(options?.cacheRetention === "none" ? { cacheControl: { mode: "OFF" } } : {}),
         labels: {
@@ -741,7 +640,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
             throw new ConfigurationError("Native Antigravity tool choice requires a function");
           const name = "function" in choice ? choice.function.name : choice.name;
           mode = "ANY";
-          if (name) allowedFunctionNames = routes.allowedNames(name);
+          if (name) allowedFunctionNames = [routes.wireName(name)];
         }
         request.toolConfig = {
           functionCallingConfig: { mode, ...(allowedFunctionNames ? { allowedFunctionNames } : {}) },
@@ -759,7 +658,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       let payload = nativeSystemInstruction(
         (await options?.onPayload?.(native, model)) ?? native,
         routes.skillAliases,
-        model.provider === "google-antigravity" ? (name) => routes.hostName(name) : undefined,
+        model.provider === "google-antigravity" ? routes : undefined,
       );
       const url = `${accountModel.baseUrl.replace(/\/+$/, "")}/v1internal:streamGenerateContent?alt=sse`;
       const headers: Record<string, string> = {
@@ -894,7 +793,7 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
               if (chunk.error) yield { error: chunk.error };
               else if (chunk.response) {
                 responseId = chunk.response.responseId || responseId;
-                functionCalls.receive(chunk.response);
+                functionCalls.receive(chunk.response, routes.restore);
                 yield chunk.response;
                 if (chunk.response.usageMetadata) {
                   // Each leg reports cumulative usage. The SDK sums prompt tokens
@@ -995,53 +894,5 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       stallSignal?.removeEventListener("abort", onStall);
     }
   })();
-  const output = createAssistantMessageEventStream();
-  const restoredCalls = new WeakMap<ToolCall, Promise<ToolCall>>();
-  const restoreCall = async (block: ToolCall): Promise<ToolCall> => {
-    let restored = restoredCalls.get(block);
-    if (!restored) {
-      restored = routes.restore(block, cwd);
-      restoredCalls.set(block, restored);
-    }
-    return { ...(await restored) };
-  };
-  const restore = async (message: AssistantMessage): Promise<AssistantMessage> => ({
-    ...message,
-    // Providers reuse their partial message/array/calls; never rename those in place.
-    content: await Promise.all(
-      message.content.map(async (block) => (block.type === "toolCall" ? restoreCall(block) : block)),
-    ),
-  });
-  output.forwardLocalWorkFrom(source);
-  void (async () => {
-    try {
-      for await (const event of source) {
-        if (event.type === "done") output.push({ ...event, message: await restore(event.message) });
-        else if (event.type === "error")
-          output.push({ ...event, error: await restore(event.error) });
-        else if (event.type === "toolcall_end")
-          output.push({
-            ...event,
-            partial: await restore(event.partial),
-            toolCall: await restoreCall(event.toolCall),
-          });
-        else if (event.type === "toolcall_delta") {
-          const partial = await restore(event.partial);
-          const block = partial.content[event.contentIndex];
-          output.push({
-            ...event,
-            partial,
-            delta: block?.type === "toolCall" ? JSON.stringify(block.arguments) : event.delta,
-          });
-        } else output.push({ ...event, partial: await restore(event.partial) });
-      }
-      if (output.resultSettled) output.end();
-      else output.end(await restore(await source.result()));
-    } catch (error) {
-      output.fail(error);
-    } finally {
-      output.forwardLocalWorkFrom(undefined);
-    }
-  })();
-  return output;
+  return source;
 };

@@ -70,7 +70,7 @@ TLS ClientHello는 선택한 `agy` 바이너리에서 정적으로 추출합니�
 - 생성 요청의 HTTP 400·413 진단 파일에는 모델과 상태 코드 등 메타데이터만 저장합니다. 파일 권한은 `0600`입니다.
 - 응답 SSE는 `response` 래퍼를 풀어 스트리밍하고 usage를 누적합니다.
 
-## 툴 이름과 스키마 모킹
+## 툴 이름 모킹
 
 서버로 나가는 툴 이름을 네이티브 이름으로 바꿉니다.
 
@@ -88,7 +88,9 @@ TLS ClientHello는 선택한 `agy` 바이너리에서 정적으로 추출합니�
 | `grep` | `grep_search` |
 | `glob` | `find_by_name` |
 
-`read`, `grep`, `glob`, `write`는 호스트 기능을 유지하려고 원래 declaration과 네이티브 declaration을 함께 내보냅니다. 응답의 툴 호출은 원래 OMP 이름으로 되돌립니다.
+툴당 선언은 하나만 보냅니다. 이름만 바꾸고 인자와 스키마는 OMP 형식을 유지합니다. 예를 들어 `read_file`은 `{"path":"./README.md:1-10"}`을 받습니다. 정규식 검색, 파일 선택자, URI와 인자 검증은 OMP가 처리합니다. 이미 사용 중인 이름과 충돌하면 원래 이름을 유지합니다. `edit`이 없을 때만 `apply_patch`가 `edit_file`을 사용합니다.
+
+코드 모드에서도 같은 이름을 씁니다. 예를 들어 JS에서는 `await tool.read_file({path: "README.md", i: "Reading project overview"})`, Python에서는 `await tool["read_file"]({"path": "README.md", "i": "Reading project overview"})`을 호출합니다. 확장은 실행 전에 별칭을 OMP 이름으로 되돌립니다.
 
 ## 시스템 프롬프트 모킹
 
