@@ -1,4 +1,4 @@
-from inspect_tls import Binary,Amd64Ops,check,get,json,sys,struct
+from inspect_tls import Binary,Amd64Ops,check,get,json,sys,struct,x86_insns,x86_prefix
 from pathlib import Path
 root=Path(__file__).resolve().parent
 make='(*Conn).makeClientHello'; grease='newGreaseECHExtension'; marshal='(*clientHelloMsg).marshalMsg'
@@ -98,12 +98,15 @@ def arm64_alpn_tokens(data):
 
 def amd64_alpn_tokens(data):
     found=[]
-    for i in range(len(data)-5):
-        if data[i]==0x66 and data[i+1]==0x81 and data[i+2]==0x38:
-            token=alpn_token(struct.pack('<H',get('<H',data,i+3)[0]))
+    for _,ins in x86_insns(data):
+        j,rex,p66=x86_prefix(ins)
+        if j>=len(ins): continue
+        op=ins[j]
+        if p66 and rex==0 and op==0x81 and len(ins)==j+4 and ins[j+1]==0x38:
+            token=alpn_token(struct.pack('<H',get('<H',ins,j+2)[0]))
             if token: found.append(token)
-        elif data[i]==0x48 and 0xb8<=data[i+1]<=0xbf and i+10<=len(data):
-            token=alpn_token(struct.pack('<Q',get('<Q',data,i+2)[0]))
+        elif rex==0x48 and 0xb8<=op<=0xbf and len(ins)==j+9:
+            token=alpn_token(struct.pack('<Q',get('<Q',ins,j+1)[0]))
             if token: found.append(token)
     return final_tokens(found)
 
