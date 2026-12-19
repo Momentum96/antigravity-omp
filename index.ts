@@ -129,7 +129,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       });
     }
     if (key && accounts.length === 0) {
-      const { token, projectId, accountId, email, expiresAt, expires } = apiKey.parse(JSON.parse(key));
+      // CLI discovery can pass a bare access token before session_start.
+      const { token, projectId, accountId, email, expiresAt, expires } = apiKey.parse(
+        key.trimStart().startsWith("{") ? JSON.parse(key) : { token: key },
+      );
       accounts.push({
         token, projectId, account: accountId ?? email ?? projectId,
         profileKey: accountProfileKey({ accountId, email, token }),

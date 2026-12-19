@@ -49,7 +49,6 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
   clampThinkingLevelForModel,
   defaultSupportedEffort,
-  mapEffortToGoogleThinkingLevel,
   resolveWireModelId,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { fetchWithRetry, getLogsDir, isBunTestRuntime, logger, readSseJson } from "@oh-my-pi/pi-utils";
@@ -471,12 +470,12 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       ].includes(details.modelProvider) && googleApiProviders.includes(apiProvider);
       const enabled =
         details.supportsThinking && (accountModel.thinking?.requiresEffort === true || !reasoningOff);
-      // An explicit level uses the same clamped effort as routing. The public
-      // Gemini mapper uses lowercase xhigh; CCPA's proto enum uses uppercase.
+      // Use the clamped CCPA tier, not the public Gemini mapper (which
+      // demotes MAX to HIGH). The roster encodes XHIGH as 100, not wire 7.
       const level =
         enabled && requestedEffort && effort && accountModel.thinking?.mode === "google-level"
-          ? mapEffortToGoogleThinkingLevel(effort, accountModel).toUpperCase()
-          : details.thinkingLevel;
+          ? effort.toUpperCase()
+          : details.thinkingLevel === 100 ? "XHIGH" : details.thinkingLevel;
       const thinkingConfig = {
         includeThoughts: enabled,
         ...(level

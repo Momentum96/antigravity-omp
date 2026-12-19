@@ -22,6 +22,7 @@ const modelDetails = z.object({
 });
 const modelRoster = z.object({
   models: z.record(z.string(), z.unknown()),
+  groupedModels: z.record(z.string(), z.unknown()).optional(),
   imageGenerationModelIds: z.array(z.string()).optional(),
 });
 const catalogFields = modelDetails.extend({
@@ -61,25 +62,7 @@ type Tier = Effort | "off";
 const budgetEfforts = THINKING_EFFORTS.filter((effort) =>
   effort === "minimal" || effort === "low" || effort === "medium" || effort === "high");
 
-// The logical ids were public selectors before direct CCPA left the SDK. These
-// are their reviewed wire aliases, not a model catalog or a classifier. The
-// generic collapse requires a live member before a family can be published.
-function tiers(
-  id: string,
-  name: string,
-  mode: "google-level" | "budget",
-  suffixes: readonly Effort[],
-  extra: readonly string[] = [],
-) {
-  return {
-    id,
-    name,
-    members: [...suffixes.map((effort) => `${id}-${effort}`), ...extra],
-    routing: Object.fromEntries(suffixes.map((effort) => [effort, `${id}-${effort}`])),
-    thinking: { mode, efforts: suffixes, requiresEffort: true },
-  } satisfies EffortVariantFamily;
-}
-
+// Non-standard legacy routes and retired selectors cannot be derived from suffixes.
 function fixed(
   id: string,
   name: string,
@@ -98,14 +81,7 @@ function thinkingPair(id: string, name: string): EffortVariantFamily {
 }
 
 const threeTiers = budgetEfforts.filter((effort) => effort !== "minimal");
-const fourTiers = [...threeTiers, ...THINKING_EFFORTS.filter((effort) => effort === "xhigh")];
-const hydrogenId = "gemini-4-hydrogen";
-const hydrogen = tiers(hydrogenId, "Gemini 4 Hydrogen", "google-level", fourTiers,
-  [`${hydrogenId}-tiered-high`, `${hydrogenId}-tiered-xhigh`]);
 const families = [
-  tiers("gemini-4-argon", "Gemini 4 Argon", "google-level", threeTiers),
-  tiers("gemini-4-carbon", "Gemini 4 Carbon", "google-level", threeTiers),
-  tiers("gemini-4-neon", "Gemini 4 Neon", "google-level", fourTiers),
   fixed("gemini-3.5-flash", "Gemini 3.5 Flash",
     ["gemini-3.5-flash-extra-low", "gemini-3.5-flash-low", "gemini-3-flash-agent"], {
       off: "gemini-3.5-flash-extra-low", minimal: "gemini-3.5-flash-extra-low", low: "gemini-3.5-flash-extra-low",
@@ -128,8 +104,6 @@ const families = [
     thinking: { mode: "google-level", efforts: threeTiers.filter((effort) => effort !== "medium") }, suppressWhenOff: true,
   } satisfies EffortVariantFamily,
   fixed("gpt-oss-120b", "GPT-OSS 120B", ["gpt-oss-120b-medium"]),
-  tiers("claude-opus-5-5", "Claude Opus 5.5", "budget", threeTiers),
-  tiers("claude-sonnet-5-5", "Claude Sonnet 5.5", "budget", threeTiers),
   fixed("claude-sonnet-4-6", "Claude Sonnet 4.6", ["claude-sonnet-4-6", "claude-sonnet-4-6-thinking"],
     {}, { retiredMembers: ["claude-sonnet-4-6-thinking"] }),
   fixed("claude-opus-4-6", "Claude Opus 4.6", ["claude-opus-4-6-thinking", "claude-opus-4-6"],
@@ -138,6 +112,69 @@ const families = [
   thinkingPair("claude-opus-4-5", "Claude Opus 4.5"),
   thinkingPair("gemini-2.5-flash", "Gemini 2.5 Flash"),
 ];
+const fixedIds = new Set(families.flatMap(({ id, members }) => [id, ...members]));
+
+// Prefer the server's variant list. Older rosters can omit it even when the
+// account exposes only one effort or only a tiered equivalent.
+const variantGroup = z.object({
+  displayName: z.string().optional(),
+  supportedThinkingLevels: z.array(z.object({ thinkingSuffix: z.string() })),
+  defaultThinkingSuffix: z.string().optional(),
+});
+
+function effortFamilies(raw: NativeModelSpec[], groups: Record<string, unknown>): EffortVariantFamily[] {
+  const live = new Map(raw.map((row) => [row.id, row]));
+  const bases = new Set(Object.keys(groups));
+  for (const row of raw) {
+    if (!row.reasoning || !/^(gemini|claude)-/.test(row.id)) continue;
+    const end = row.id.lastIndexOf("-");
+    const suffix = row.id.slice(end + 1);
+    if (suffix === "tiered" || THINKING_EFFORTS.some((effort) => effort === suffix)) {
+      bases.add(row.id.slice(0, end).replace(/-tiered$/, ""));
+    }
+  }
+
+  const result: EffortVariantFamily[] = [];
+  for (const id of bases) {
+    if (!id || live.has(id) || fixedIds.has(id)) continue;
+    const group = variantGroup.safeParse(groups[id]).data;
+    const supported = group?.supportedThinkingLevels.map(({ thinkingSuffix }) => thinkingSuffix);
+    const routing: Partial<Record<Effort, string>> = {};
+    const members: string[] = [];
+    for (const effort of THINKING_EFFORTS) {
+      if (supported && !supported.includes(effort)) continue;
+      const candidates = [`${id}-${effort}`, `${id}-tiered-${effort}`].filter((key) => live.get(key)?.reasoning);
+      // Prefer the direct member but consume its tiered duplicate as well.
+      if (candidates[0]) routing[effort] = candidates[0];
+      members.push(...candidates);
+    }
+    // Legacy Flash has one extra shared route and a minimal alias for low.
+    const flash = /^gemini-(\d+)\.(\d+)-flash$/.exec(id);
+    const legacyFlash = !group && flash && (Number(flash[1]) > 3 || (flash[1] === "3" && Number(flash[2]) >= 6));
+    if (legacyFlash) {
+      const shared = id + "-tiered";
+      if (live.get(shared)?.reasoning) members.push(shared);
+      if (routing.low && !routing.minimal) routing.minimal = routing.low;
+    }
+    const first = members[0] ? live.get(members[0]) : undefined;
+    if (!first) continue;
+    const efforts = THINKING_EFFORTS.filter((effort) => routing[effort] !== undefined);
+    const selected = efforts.find((effort) => effort === group?.defaultThinkingSuffix);
+    const defaultMember = selected && routing[selected];
+    const fallbackName = flash ? `Gemini ${flash[1]}.${flash[2]} Flash` : id;
+    const display = first.name === first.id ? fallbackName : first.name.replace(/\s*\((?:minimal|low|medium|high|xhigh|extra high|max)\)$/i, "");
+    result.push({
+      id, name: group?.displayName || display, members, routing,
+      ...(defaultMember ? { defaultMember } : {}),
+      thinking: {
+        mode: id.startsWith("claude-") ? "budget" : "google-level",
+        efforts: efforts.length ? efforts : budgetEfforts,
+        requiresEffort: true,
+      },
+    });
+  }
+  return result;
+}
 
 function projectRoster(roster: z.infer<typeof modelRoster>, baseUrl: string): NativeModelSpec[] {
   const imageOutputs = new Set(roster.imageGenerationModelIds);
@@ -157,29 +194,8 @@ function projectRoster(roster: z.infer<typeof modelRoster>, baseUrl: string): Na
       maxTokens: row.data.maxOutputTokens > 0 ? row.data.maxOutputTokens : 64000,
     }];
   });
-  const live = new Set(raw.map(({ id }) => id));
-  const hydrogenFamily = {
-    ...hydrogen,
-    routing: {
-      ...hydrogen.routing,
-      high: live.has(`${hydrogenId}-high`) ? `${hydrogenId}-high` : `${hydrogenId}-tiered-high`,
-      xhigh: live.has(`${hydrogenId}-xhigh`) ? `${hydrogenId}-xhigh` : `${hydrogenId}-tiered-xhigh`,
-    },
-  };
-  const flashFamilies = new Map<string, EffortVariantFamily>();
-  for (const { id } of raw) {
-    const [, revision, major, minor] = /^gemini-((\d+)\.(\d+))-flash-(?:low|medium|high|tiered)$/.exec(id) ?? [];
-    if (Number(major) < 3 || (major === "3" && Number(minor) < 6)) continue;
-    if (!revision || flashFamilies.has(revision)) continue;
-    const base = `gemini-${revision}-flash`;
-    const family = tiers(base, `Gemini ${revision} Flash`, "google-level", threeTiers, [`${base}-tiered`]);
-    flashFamilies.set(revision, {
-      ...family,
-      routing: { ...family.routing, minimal: `${base}-low` },
-      thinking: { mode: "google-level", efforts: budgetEfforts, requiresEffort: true },
-    });
-  }
-  return collapseVariants(raw, { table: { families: [...families, hydrogenFamily, ...flashFamilies.values()] } })
+  const discovered = effortFamilies(raw, roster.groupedModels ?? {});
+  return collapseVariants(raw, { table: { families: [...families, ...discovered] } })
     .map((model) => {
       const thinking = model.thinking;
       if (!thinking?.effortRouting || !thinking.efforts) return model;
